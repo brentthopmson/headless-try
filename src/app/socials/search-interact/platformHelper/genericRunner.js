@@ -9,6 +9,7 @@
 // they stay on the workflow path until per-platform comment DOM is proven.
 
 import logger from '../../../../utils/logger.js';
+import { normalizeTypedDashes } from '../../../../utils/typedText.js';
 import { DOMHelpers, checkGate, consumeAction, campaignVoiceBlock, structuralTaskLine } from '../../_shared/routeHelper.js';
 import { getPlatformLimits } from '../../_shared/limits.js';
 import { capturePostFrames, fetchPosterImageBase64 } from '../../_shared/routeHelper.js';
@@ -24,7 +25,7 @@ function stripMentions(text) {
     return String(text || '').replace(/@[A-Za-z0-9._-]+/g, ' ').replace(/@+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 function sanitizeTypedText(text, maxChars = 0, keepMentions = true) {
-    let s = String(text || '').replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+    let s = normalizeTypedDashes(text).replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
     s = s.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/[\x00-\x1F\x7F]/g, ' ');
     s = s.replace(/<\/?\s*[A-Za-z][^>]*?>/g, ' ');
     if (/^<!doctype|^<html/i.test(s.trimStart().slice(0, 40))) return '';
@@ -64,13 +65,15 @@ function placementReply(commenter, author) {
 }
 
 export async function runGenericEngagement(page, opts) {
-    const { platform, platformConfig, ai, profileId, campaignId, keywords, maxResultsPerKeyword = 5, maxRepliesPerPost = 30, stopAfterHours = 0, socialStrategyPrompt, requireAiForComments: _requireAiForCommentsRaw = false, targetedComments: _targetedCommentsRaw, taskId = 'session' } = opts;
+    const { platform, platformConfig, ai, profileId, campaignId, keywords, maxResultsPerKeyword = 5, maxRepliesPerPost = 30, stopAfterHours = 0, socialStrategyPrompt, allowComments: _allowCommentsRaw, requireAiForComments: _requireAiForCommentsRaw = false, targetedComments: _targetedCommentsRaw, taskId = 'session' } = opts;
     const commentPolicy = await resolveCommentPolicy(
-        { requireAiForComments: _requireAiForCommentsRaw, targetedComments: _targetedCommentsRaw },
+        { allowComments: _allowCommentsRaw, requireAiForComments: _requireAiForCommentsRaw, targetedComments: _targetedCommentsRaw },
         { campaignId, log: logger, label: `generic:${taskId}:policy` }
     );
+    const allowComments = commentPolicy.allowComments;
     const requireAiForComments = commentPolicy.requireAiForComments;
     const targetedComments = commentPolicy.targetedComments;
+    logger.info(`[generic:${taskId}] maxRepliesPerPost=${maxRepliesPerPost} (per-post reply cap).`);
     const { canonicalAction } = limitsCore;
     const s = platformConfig.selectors || {};
     const likeSel = s.likeButton || s.upvoteButton || "button[aria-label*='Like']";
@@ -315,6 +318,13 @@ export async function runGenericEngagement(page, opts) {
             });
         }
 
+        // --- master comment switch ---
+        if (!allowComments) {
+            logger.info(`${label} allowComments=OFF — skipping main comment and reply waves (likes still run).`);
+            results.push({ keyword: kw, url: v.url, author: v.author, status: 'comment_skipped_master_off', comment: '' });
+            return likeDone ? 'ok' : 'fail';
+        }
+
         // --- main comment (voice-framed, verified post) ---
         if (actionExhausted.comment) { logger.info(`${label} comment per-run cap hit — skipping comment`); results.push({ keyword: kw, url: v.url, author: v.author, status: 'comment_cap_skip', comment: '' }); return likeDone ? 'ok' : 'fail'; }
         const commentGate = await checkGate(platform, profileId, 'comment');
@@ -352,7 +362,7 @@ export async function runGenericEngagement(page, opts) {
         if (s.commentItem && s.commentReplyButton) {
             const wave = await runCommentWaves(page, {
                 platform, platformConfig, profileId, campaignId, taskId,
-                maxRepliesPerPost, requireAiForComments, targetedComments, targetScreen,
+                maxRepliesPerPost, allowComments, requireAiForComments, targetedComments, targetScreen,
                 author: v.author || 'author', socialStrategyPrompt,
                 analysisText: analyzed, aiOverride: ai, log: logger,
             });

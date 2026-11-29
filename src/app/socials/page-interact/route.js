@@ -167,6 +167,7 @@ async function processTask(taskPayload) {
         log: logger,
         label: `page:${taskId}:policy`,
     });
+    const allowComments = commentPolicy.allowComments;
     const requireAiForComments = commentPolicy.requireAiForComments;
     const targetedComments = commentPolicy.targetedComments;
     const maxRepliesPerPost = Math.max(1, parseInt(taskPayload.maxRepliesPerPost, 10) || 30);
@@ -302,6 +303,7 @@ async function processTask(taskPayload) {
                     stopAfterHours: Number(taskPayload.stopAfterHours) || 0,
                     maxRepliesPerPost,
                     maxResultsPerKeyword: Math.max(1, parseInt(taskPayload.maxResultsPerKeyword, 10) || 5),
+                    allowComments,
                     requireAiForComments,
                     targetedComments,
                     socialStrategyPrompt: socialStrategyPrompt || '',
@@ -334,8 +336,9 @@ async function processTask(taskPayload) {
                             stopAfterHours: Number(taskPayload.stopAfterHours) || 0,
                             maxRepliesPerPost,
                             maxResultsPerKeyword: Math.max(1, parseInt(taskPayload.maxResultsPerKeyword, 10) || 5),
+                            allowComments,
                             requireAiForComments,
-                    targetedComments,
+                            targetedComments,
                         });
                         for (const [k, v] of Object.entries(run.quota || {})) { if (k === "total") continue; quota[k] = (quota[k] || 0) + (Number(v) || 0); }
                         results.push(...(run.results || []).map(r => ({ ...r, keyword: d.username, discovered: true })));
@@ -366,8 +369,9 @@ async function processTask(taskPayload) {
                             stopAfterHours: Number(taskPayload.stopAfterHours) || 0,
                             maxEngagements: Number(taskPayload.maxEngagements) || 20,
                             maxRepliesPerPost,
+                            allowComments,
                             requireAiForComments,
-                    targetedComments,
+                            targetedComments,
                         });
                         for (const [k, v] of Object.entries(actRun.quota || {})) {
                             if (k === "total") continue;
@@ -415,6 +419,7 @@ async function processTask(taskPayload) {
                     campaignId: taskPayload.campaignId || null,
                     platformConfig,
                     socialStrategyPrompt,
+                    allowComments,
                     requireAiForComments,
                     targetedComments,
                 };

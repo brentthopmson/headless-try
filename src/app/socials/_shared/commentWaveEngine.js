@@ -8,6 +8,7 @@
 // Selector/DOM failures are non-fatal: log and skip, never break the campaign.
 
 import logger from "../../../utils/logger.js";
+import { normalizeTypedDashes } from "../../../utils/typedText.js";
 import { checkGate, consumeAction, campaignVoiceBlock, structuralTaskLine } from "./routeHelper.js";
 import { resolveCommentPolicy } from "./commentPolicy.js";
 import { screenTargets, isTargetApproved } from "./commentTargeting.js";
@@ -21,7 +22,7 @@ function stripMentions(text) {
     return String(text || '').replace(/@[A-Za-z0-9._-]+/g, ' ').replace(/@+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 function sanitizeTypedText(text, maxChars = 0, keepMentions = true) {
-    let s = String(text || '').replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+    let s = normalizeTypedDashes(text).replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
     s = s.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/[\x00-\x1F\x7F]/g, ' ');
     s = s.replace(/<\/?\s*[A-Za-z][^>]*?>/g, ' ');
     if (/^<!doctype|^<html/i.test(s.trimStart().slice(0, 40))) return '';
@@ -63,6 +64,7 @@ export async function runCommentWaves(page, opts = {}) {
         campaignId = null,
         taskId = 'waves',
         maxRepliesPerPost = 30,
+        allowComments: _allowCommentsRaw,
         requireAiForComments: _requireAiForCommentsRaw = false,
         targetedComments: _targetedCommentsRaw,
         targetScreen: _targetScreenRaw = null,
@@ -75,9 +77,10 @@ export async function runCommentWaves(page, opts = {}) {
         log = logger,
     } = opts;
     const policy = await resolveCommentPolicy(
-        { requireAiForComments: _requireAiForCommentsRaw, targetedComments: _targetedCommentsRaw },
+        { allowComments: _allowCommentsRaw, requireAiForComments: _requireAiForCommentsRaw, targetedComments: _targetedCommentsRaw },
         { campaignId, log, label: `waves:${taskId}:policy` }
     );
+    const allowComments = policy.allowComments;
     const requireAiForComments = policy.requireAiForComments;
     const targetedComments = policy.targetedComments;
     let targetScreen = _targetScreenRaw;
@@ -156,6 +159,8 @@ export async function runCommentWaves(page, opts = {}) {
         });
     }
     const cap = Math.max(1, Number(maxRepliesPerPost) || 30);
+    log.info(`${prefix} maxRepliesPerPost=${cap} (per-post reply cap).`);
+    if (!allowComments) log.info(`${prefix} allowComments=OFF — reply phase disabled; comment likes continue.`);
     const seen = new Set();
     let capLogged = false;
     const maxItems = Math.min(comments.length, cap + 8); // a few extra slots for failures
@@ -206,7 +211,7 @@ export async function runCommentWaves(page, opts = {}) {
         }
 
         // 2) Reply (capped) — central targeting gate BEFORE any reply DOM click
-        if (replies >= cap) continue;
+        if (!allowComments || replies >= cap) continue;
         if (targetedComments && targetScreen && !isTargetApproved(targetScreen, c)) {
             log.info(`${prefix} reply skipped (targetedComments): "${String(c.text || '').slice(0, 50)}..."`);
             continue;

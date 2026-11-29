@@ -56,6 +56,7 @@ async function processTask(taskPayload) {
         log: logger,
         label: `activities:${taskId}:policy`,
     });
+    const allowComments = commentPolicy.allowComments;
     const requireAiForComments = commentPolicy.requireAiForComments;
     const targetedComments = commentPolicy.targetedComments;
     const maxRepliesPerPost = Math.max(1, parseInt(taskPayload.maxRepliesPerPost, 10) || 30);
@@ -141,6 +142,7 @@ async function processTask(taskPayload) {
                 stopAfterHours: Number(taskPayload.stopAfterHours) || 0,
                 maxEngagements: Number(taskPayload.maxEngagements) || 20,
                 maxRepliesPerPost,
+                allowComments,
                 requireAiForComments,
                 targetedComments,
                 socialStrategyPrompt,
@@ -186,6 +188,7 @@ async function processTask(taskPayload) {
                     campaignId: taskPayload.campaignId || null,
                     platformConfig,
                     socialStrategyPrompt,
+                    allowComments,
                     requireAiForComments,
                     targetedComments,
                 };

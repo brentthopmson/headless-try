@@ -87,9 +87,10 @@ async function processTask(taskRow, columnIndexes) {
         const taskId = get('taskId');
         const campaignId = get('campaignId') || null;
         const commentPolicy = await resolveCommentPolicy(
-            { requireAiForComments: get('requireAiForComments'), targetedComments: get('targetedComments') },
+            { allowComments: get('allowComments'), requireAiForComments: get('requireAiForComments'), targetedComments: get('targetedComments') },
             { campaignId, log: logger, label: `search:${taskId}:policy` }
         );
+        const allowComments = commentPolicy.allowComments;
         const requireAiForComments = commentPolicy.requireAiForComments;
         const targetedComments = commentPolicy.targetedComments;
         let browser = null;
@@ -211,6 +212,8 @@ async function processTask(taskRow, columnIndexes) {
                 maxRepliesPerPost,
                 stopAfterHours: interactionStopAfterHours,
                 socialStrategyPrompt,
+                allowComments,
+                allowComments,
                 requireAiForComments,
                 targetedComments,
                 taskId,
@@ -286,6 +289,7 @@ async function processTask(taskRow, columnIndexes) {
                 platform, platformConfig, ai: MultiProviderAI, profileId, campaignId,
                 keywords: searchQueries, maxResultsPerKeyword, maxRepliesPerPost,
                 stopAfterHours: interactionStopAfterHours, socialStrategyPrompt, taskId,
+                allowComments,
                 requireAiForComments,
                 targetedComments,
             });
@@ -325,6 +329,7 @@ async function processTask(taskRow, columnIndexes) {
                     campaignId,
                     platformConfig,
                     socialStrategyPrompt,
+                    allowComments,
                     requireAiForComments,
                     targetedComments,
                 };

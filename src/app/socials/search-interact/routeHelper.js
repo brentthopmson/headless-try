@@ -1,5 +1,6 @@
 import axios from 'axios';
 import logger from "../../../utils/logger.js";
+import { normalizeTypedDashes } from "../../../utils/typedText.js";
 import { getSheetDataApi, updateSheetRowApi, stripFormulaColumns } from '../../api/googlesheets.js';
 import { DOMHelpers, checkGate, consumeAction, capturePostFrame, capturePostFrames, fetchPosterImageBase64, postCommentVerified, campaignVoiceBlock, structuralTaskLine } from '../_shared/routeHelper.js';
 import { resolveCommentPolicy } from '../_shared/commentPolicy.js';
@@ -53,7 +54,7 @@ export function stripMentions(text) {
 // markup/JSON garbage can never post verbatim. Returns '' when nothing
 // postable remains (caller falls back / skips).
 export function sanitizeTypedText(text, maxChars = 0, keepMentions = false) {
-    let s = String(text || '').replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+    let s = normalizeTypedDashes(text).replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
     s = s.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/[\x00-\x1F\x7F]/g, ' ');
     s = s.replace(/<\/?\s*[A-Za-z][^>]*?>/g, ' ');
     if (/^<!doctype|^<html/i.test(s.trimStart().slice(0, 40))) return '';
@@ -254,12 +255,14 @@ export async function runSearchInteractEngagement(page, opts) {
     // CENTRAL POLICY: resolve both toggles here; fall back to campaign settings
     // for older/sheet-driven tasks that were not stamped by execute-campaign.
     const policy = await resolveCommentPolicy(
-        { requireAiForComments: _requireAiForCommentsRaw, targetedComments: opts.targetedComments },
+        { allowComments: opts.allowComments, requireAiForComments: _requireAiForCommentsRaw, targetedComments: opts.targetedComments },
         { campaignId, log: logger, label: `engage:${taskId}:policy` }
     );
+    const allowComments = policy.allowComments;
     const requireAiForComments = policy.requireAiForComments;
     const targetedComments = policy.targetedComments;
     logger.info(`[engage:${taskId}] requireAiForComments=${requireAiForComments ? 'ON' : 'OFF'} — ${requireAiForComments ? 'comments/replies skipped when AI unavailable (likes/follows still run)' : 'emoji fallbacks allowed when AI unavailable'}; targetedComments=${targetedComments ? 'ON' : 'OFF'}.`);
+    logger.info(`[engage:${taskId}] maxRepliesPerPost=${maxRepliesPerPost} (SETTINGS.interactionMaxRepliesPerPost; per-post reply cap).`);
 
     // Per-account post deduplication: avoid re-engaging already completed posts
     let accountPostStatuses = {};
@@ -1185,6 +1188,11 @@ export async function runSearchInteractEngagement(page, opts) {
                     // (comment-like/reply waves on existing comments may still run if permitted).
                     let generatedComment = '';
                     let skipMainCommentAction = !!actionExhausted.comment;
+                    if (!allowComments) {
+                        skipMainCommentAction = true;
+                        logger.info(`[engage:${taskId}] allowComments=OFF — skipping main post comment (likes still run).`);
+                        results.push({ keyword, url: video.url, author: video.author, status: 'comment_skipped_master_off', comment: '' });
+                    }
                     if (skipMainCommentAction) {
                         logger.info(`[engage:${taskId}] Post-comment action exhausted (${actionExhausted.comment.type}) — skipping main comment only.`);
                     } else {
@@ -1699,7 +1707,10 @@ export async function runSearchInteractEngagement(page, opts) {
                         // ---- 2. REPLY to the comment ----
                         // Per-post cap: stop replying once this post has received
                         // maxRepliesPerPost replies, but KEEP liking comments.
-                        let skipReplyComment = !!actionExhausted.commentComment;
+                        let skipReplyComment = !!actionExhausted.commentComment || !allowComments;
+                        if (!allowComments) {
+                            logger.info(`[engage:${taskId}] allowComments=OFF — comment likes continue, reply phase disabled.`);
+                        }
                         // CENTRAL TARGETING: AI screened this comment before any
                         // reply DOM work. Non-target comments are still liked.
                         if (!skipReplyComment && targetedComments && targetScreen && !isTargetApproved(targetScreen, comment)) {

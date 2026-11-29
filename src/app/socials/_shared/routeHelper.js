@@ -6,6 +6,7 @@ import https from 'https';
 import http from 'http';
 import extractZip from 'extract-zip';
 import logger from "../../../utils/logger.js";
+import { normalizeTypedDashes } from "../../../utils/typedText.js";
 import { getSheetDataApi, updateSheetRowApi, appendSheetRowApi, stripFormulaColumns } from '../../api/googlesheets.js';
 import { localExecutablePath, isDev, fullChromiumExecutablePath, launchBrowser } from "../../../utils/utils.js";
 import { applyIdentityToPage } from "../../../utils/identity.js";
@@ -1171,15 +1172,17 @@ function collectWorkflowTargets(source) {
 
 // ==================== Generic Workflow Executor ====================
 
-export async function executeWorkflow(page, workflow, context, platformConfig, aiProvider, requireAiForComments = false) {
-    // CENTRAL POLICY: both toggles resolved from the task context (with campaign
-    // settings fallback). The positional arg stays for backward compatibility.
-    const commentPolicy = await resolveCommentPolicy(
-        { requireAiForComments, targetedComments: context?.targetedComments },
+export async function executeWorkflow(page, workflow, context, platformConfig, aiProvider, requireAiForComments = false, policyOverride = null) {
+    // CENTRAL POLICY: all three toggles resolved from the task context (with
+    // campaign settings fallback). DM/inbox callers may pass a policy override
+    // so the public-comment master switch does not block direct messages.
+    const commentPolicy = policyOverride || await resolveCommentPolicy(
+        { allowComments: context?.allowComments, requireAiForComments, targetedComments: context?.targetedComments },
         { campaignId: context?.campaignId || null, log: logger, label: 'workflow:policy' }
     );
     const requireAiForCommentsEffective = commentPolicy.requireAiForComments;
     const targetedComments = commentPolicy.targetedComments;
+    const commentsBlocked = commentPolicy.gateComments === true;
     let workflowTargetScreen = context?.targetScreen || null;
     const results = {};
     // Set when the guard blocked an AI-generated comment/reply — the following
@@ -1202,6 +1205,21 @@ export async function executeWorkflow(page, workflow, context, platformConfig, a
             const stepContext = { ...context, ...results, platformConfig, selectors: platformConfig.selectors, ...platformConfig };
 
             logger.debug(`[executeWorkflow] Step ${stepNum}/${workflow.steps.length}: ${action}`);
+
+            // MASTER COMMENT SWITCH: no AI generation, typing or submission for
+            // public comment/reply steps when allowComments is OFF. Other
+            // workflow steps (search, like, follow, DM) continue normally.
+            if (commentsBlocked) {
+                const rawSel = String(step.selector || '');
+                const isAiComment = action === 'aiGenerateComment' || action === 'aiGenerateReply';
+                const isCommentFill = action === 'fillText' && /commentBox|replyTextBox|comment/i.test(rawSel);
+                const isCommentSubmit = action === 'click' && /commentSubmit|replySubmit|commentPost/i.test(rawSel);
+                if (isAiComment || isCommentFill || isCommentSubmit) {
+                    if (isAiComment) commentGenerationBlocked = true;
+                    logger.info(`[executeWorkflow] Step ${stepNum} skipped (${action}) — allowComments=OFF.`);
+                    continue;
+                }
+            }
 
             // Guard: if AI was required but unavailable, never type or submit a
             // comment/reply (covers every platform's workflow-based endpoints).
@@ -1366,6 +1384,7 @@ export async function executeWorkflow(page, workflow, context, platformConfig, a
                             let gated = aiProvider?.sanitizeAiPlainText
                                 ? aiProvider.sanitizeAiPlainText(String(rawGen || ''))
                                 : String(rawGen || '').replace(/<\/?\s*[A-Za-z][^>]*?>/g, ' ').replace(/[\x00-\x1F\x7F]/g, ' ').trim();
+                            gated = normalizeTypedDashes(gated);
                             if (gated && /[A-Za-zÀ-ÿ0-9,;:\-–—]$/.test(gated)) {
                                 const closed = gated.replace(/[,;:\-–—\s]+$/, '');
                                 gated = closed ? closed + '.' : '';

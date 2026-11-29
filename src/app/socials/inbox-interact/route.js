@@ -1,5 +1,6 @@
 ﻿import { NextResponse } from "next/server";
 import logger from "../../../utils/logger.js";
+import { normalizeTypedDashes } from "../../../utils/typedText.js";
 import {
     getPlatformConfig,
     getWorkflow,
@@ -65,6 +66,7 @@ async function processTask(taskPayload) {
             campaignId: taskPayload.campaignId || taskPayload.campaign || null,
             log: logger,
             label: `inbox:${taskId}:policy`,
+            applyAllowComments: false, // DMs are not public comments
         });
 
         logger.info(`[processTask] ${taskId}: ${platform}/${operation} target=${keyword}`);
@@ -93,7 +95,7 @@ async function processTask(taskPayload) {
         const platformConfig = getPlatformConfig(platform);
 
         // Generate AI message if messageText not provided but socialStrategyPrompt exists
-        let finalMessageText = messageText;
+        let finalMessageText = normalizeTypedDashes(messageText);
         if (!finalMessageText && socialStrategyPrompt && sendsMessage) {
             try {
                 const promptTemplate = platformConfig.aiPrompts?.generateColdMessage || "";
@@ -117,7 +119,7 @@ async function processTask(taskPayload) {
                 finalMessageText = (typeof MultiProviderAI.sanitizeAiPlainText === 'function'
                     ? MultiProviderAI.sanitizeAiPlainText(String(rawDm || ''), 1000)
                     : String(rawDm || '').replace(/<\/?\s*[A-Za-z][^>]*?>/g, ' ').replace(/[\x00-\x1F\x7F]/g, ' ').trim().slice(0, 1000));
-                finalMessageText = finalMessageText.replace(/@+[A-Za-z0-9._-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1000);
+                finalMessageText = normalizeTypedDashes(finalMessageText).replace(/@+[A-Za-z0-9._-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1000);
                 if (!finalMessageText) throw new Error('empty DM');
                 logger.info(`[processTask] AI generated message for ${taskId}`);
             } catch (e) {
@@ -190,7 +192,7 @@ async function processTask(taskPayload) {
                         const frame = `VOICE (cold DM ${platform}, first message): you are opening a conversation with @${recipient}. They have NOT replied to you yet. Do NOT act as if they wrote to you. "You" = recipient; "I" = sender.`;
                         const prompt = `${frame}\n\n${tmpl}`.replace('{{socialStrategyPrompt}}', socialStrategyPrompt).replace('{context}', recipient);
                         const raw = await MultiProviderAI.generate(prompt);
-                        const clean = (typeof MultiProviderAI.sanitizeAiPlainText === 'function' ? MultiProviderAI.sanitizeAiPlainText(String(raw || ''), 1000) : String(raw || '').trim()).replace(/@+[A-Za-z0-9._-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1000);
+                        const clean = normalizeTypedDashes(typeof MultiProviderAI.sanitizeAiPlainText === 'function' ? MultiProviderAI.sanitizeAiPlainText(String(raw || ''), 1000) : String(raw || '').trim()).replace(/@+[A-Za-z0-9._-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1000);
                         if (clean) dmText = clean;
                     } catch (e) { logger.warn(`[processTask] DM gen for ${recipient} failed: ${e.message}`); }
                 }
@@ -224,6 +226,7 @@ async function processTask(taskPayload) {
                         const actRun = await actHelper.runActivitiesInteract({
                             page, platform, profileId,
                             campaignId: taskPayload.campaignId || taskPayload.campaign || null,
+                            allowComments: commentPolicy.allowComments,
                             requireAiForComments: commentPolicy.requireAiForComments,
                             targetedComments: commentPolicy.targetedComments,
                             taskId: taskId + '-fallback',
@@ -279,6 +282,7 @@ async function processTask(taskPayload) {
                         const actRun = await actHelper.runActivitiesInteract({
                             page, platform, profileId,
                             campaignId: taskPayload.campaignId || taskPayload.campaign || null,
+                            allowComments: commentPolicy.allowComments,
                             requireAiForComments: commentPolicy.requireAiForComments,
                             targetedComments: commentPolicy.targetedComments,
                             taskId: taskId + '-fallback',
@@ -316,7 +320,7 @@ async function processTask(taskPayload) {
             for (const workflow of workflows) {
                 // Policy is resolved centrally; the existing no-text guard below
                 // still blocks any DM that has no AI-generated message.
-                const wfResult = await executeWorkflow(page, workflow, context, platformConfig, MultiProviderAI, commentPolicy.requireAiForComments);
+                const wfResult = await executeWorkflow(page, workflow, context, platformConfig, MultiProviderAI, commentPolicy.requireAiForComments, commentPolicy);
                 for (const [k, v] of Object.entries(wfResult.__quota || {})) {
                     const key = k === "coldMessage" ? "inboxReply" : k;
                     quota[key] = (quota[key] || 0) + (Number(v) || 0);

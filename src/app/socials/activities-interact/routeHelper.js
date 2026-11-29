@@ -32,6 +32,7 @@ export async function runActivitiesInteract(options = {}) {
         stopAfterHours = 0,
         maxEngagements = 20,
         maxRepliesPerPost = 30,
+        allowComments: _allowCommentsRaw,
         requireAiForComments: _requireAiForCommentsRaw = false,
         targetedComments: _targetedCommentsRaw,
         socialStrategyPrompt = '',
@@ -39,9 +40,10 @@ export async function runActivitiesInteract(options = {}) {
     } = options;
 
     const policy = await resolveCommentPolicy(
-        { requireAiForComments: _requireAiForCommentsRaw, targetedComments: _targetedCommentsRaw },
+        { allowComments: _allowCommentsRaw, requireAiForComments: _requireAiForCommentsRaw, targetedComments: _targetedCommentsRaw },
         { campaignId, log, label: `activities:${taskId}:policy` }
     );
+    const allowComments = policy.allowComments;
     const requireAiForComments = policy.requireAiForComments;
     const targetedComments = policy.targetedComments;
 
@@ -80,7 +82,7 @@ export async function runActivitiesInteract(options = {}) {
             if (!scfg?.selectors?.commentItem || !scfg?.selectors?.commentReplyButton) return;
             const wave = await runCommentWaves(page, {
                 platform, platformConfig: scfg, profileId, campaignId, taskId,
-                maxRepliesPerPost, requireAiForComments, targetedComments,
+                maxRepliesPerPost, allowComments, requireAiForComments, targetedComments,
                 author: '', socialStrategyPrompt, analysisText: '',
                 aiOverride: MultiProviderAI, log,
             });
@@ -151,6 +153,13 @@ export async function runActivitiesInteract(options = {}) {
                     index += 1;
                     continue;
                 }
+                if (action === "comment" && !allowComments) {
+                    results.push({ type: item.type, status: "COMMENT_SKIPPED_MASTER_OFF", reason: "allow_comments_off", postId: gate.postId });
+                    await helper.openNotifications(page);
+                    await enforceSingleTab(page, `[${taskId}]`);
+                    index += 1;
+                    continue;
+                }
                 if (action === "comment" && requireAiForComments && !messageText) {
                     results.push({ type: item.type, status: "COMMENT_SKIPPED_AI_REQUIRED", reason: "no_ai_message", postId: gate.postId });
                     await helper.openNotifications(page);
@@ -212,7 +221,7 @@ export async function runActivitiesInteract(options = {}) {
                         else { ctx.failed += 1; results.push({ type: "fyp_like", status: "FAILED", reason: outcome?.reason, step: feedSteps }); }
                     } else { break; }
                     // Optional comment on the feed post (quota-gated, AI text if provided).
-                    if (messageText && await ctx.check("comment")) {
+                    if (allowComments && messageText && await ctx.check("comment")) {
                         const cOutcome = await helper.comment(page, messageText).catch(() => null);
                         const cOk = !!(cOutcome && (cOutcome.verified || cOutcome.unverified));
                         if (cOk) { await ctx.record("comment", 1); ctx.engaged += 1; results.push({ type: "fyp_comment", status: "DONE", step: feedSteps }); }

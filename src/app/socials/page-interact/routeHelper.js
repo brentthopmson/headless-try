@@ -39,6 +39,7 @@ export async function runPageInteract(options = {}) {
         stopAfterHours = 0,
         maxRepliesPerPost = 30,
         maxResultsPerKeyword = 5,
+        allowComments: _allowCommentsRaw,
         requireAiForComments: _requireAiForCommentsRaw = false,
         targetedComments: _targetedCommentsRaw,
         socialStrategyPrompt = '',
@@ -46,9 +47,10 @@ export async function runPageInteract(options = {}) {
     } = options;
 
     const policy = await resolveCommentPolicy(
-        { requireAiForComments: _requireAiForCommentsRaw, targetedComments: _targetedCommentsRaw },
+        { allowComments: _allowCommentsRaw, requireAiForComments: _requireAiForCommentsRaw, targetedComments: _targetedCommentsRaw },
         { campaignId, log, label: `page:${taskId}:policy` }
     );
+    const allowComments = policy.allowComments;
     const requireAiForComments = policy.requireAiForComments;
     const targetedComments = policy.targetedComments;
 
@@ -126,6 +128,11 @@ export async function runPageInteract(options = {}) {
                         results.push({ handle, status: "ALREADY_INTERACTED", reason: "main_post_already_liked", postId: livePostId, target: page.url() });
                         continue;
                     }
+                    if (baseAction !== 'like' && !allowComments) {
+                        log.info(`[${taskId}] allowComments=OFF — skipping profile comment (like/follow actions still run).`);
+                        results.push({ handle, status: 'COMMENT_SKIPPED_MASTER_OFF', reason: 'allow_comments_off' });
+                        continue;
+                    }
                     if (baseAction !== 'like' && requireAiForComments && !messageText) {
                         log.info(`[${taskId}] Comment skipped: AI required but no message available (handle=${handle}).`);
                         results.push({ handle, status: "COMMENT_SKIPPED_AI_REQUIRED", reason: "no_ai_message" });
@@ -147,7 +154,7 @@ export async function runPageInteract(options = {}) {
                         if (scfg?.selectors?.commentItem && scfg?.selectors?.commentReplyButton) {
                             const wave = await runCommentWaves(page, {
                                 platform, platformConfig: scfg, profileId, campaignId, taskId,
-                                maxRepliesPerPost, requireAiForComments, targetedComments,
+                                maxRepliesPerPost, allowComments, requireAiForComments, targetedComments,
                                 author: String(handle || '').replace(/^@+/, ''),
                                 socialStrategyPrompt, analysisText: '',
                                 aiOverride: MultiProviderAI, log,

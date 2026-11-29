@@ -1630,7 +1630,8 @@ if (!String(settings.helperKeyword || "").trim()) {
         const maxResultsPerKeyword = Math.max(1, parseInt(settings.maxResultsPerKeyword, 10) || 5);
         // Per-post reply cap from SETTINGS.interactionMaxRepliesPerPost (default 30).
         const maxRepliesPerPost = await getMaxRepliesPerPost();
-        // Resolve BOTH comment-policy toggles once, centrally — every queued
+        logger.info(`[execute] maxRepliesPerPost=${maxRepliesPerPost} (SETTINGS.interactionMaxRepliesPerPost; per-post reply cap).`);
+        // Resolve ALL comment-policy toggles once, centrally — every queued
         // interaction task inherits them (older/sheet-driven tasks fall back
         // to campaign settings in the resolver).
         const commentPolicy = await resolveCommentPolicy(settings, { campaignId, log: logger, label: 'execute:policy' });
@@ -1656,6 +1657,7 @@ if (!String(settings.helperKeyword || "").trim()) {
             maxRepliesPerPost,
             // Parse properly — the old `!!` read a stored string "false" as true.
             // Keep this identical to line 2061 and every social route.
+            allowComments: commentPolicy.allowComments,
             requireAiForComments: commentPolicy.requireAiForComments,
             targetedComments: commentPolicy.targetedComments,
             fallbackToActivities: true,
@@ -2155,6 +2157,7 @@ if (!String(settings.helperKeyword || "").trim()) {
                 searchQueries: [""],
                 maxResultsPerKeyword,
                 maxRepliesPerPost: getMaxRepliesPerPost(),
+                allowComments: commentPolicy.allowComments,
                 requireAiForComments: commentPolicy.requireAiForComments,
                 targetedComments: commentPolicy.targetedComments,
                 fallbackToActivities: true,

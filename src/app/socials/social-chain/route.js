@@ -123,10 +123,12 @@ async function processTask(task) {
     const stopAfterHours = Math.max(0, parseFloat(task.interactionStopAfterHours ?? task.stopAfterHours) || 0);
     const engagementMode = task.engagementMode === true || String(task.engagementMode || "").toLowerCase() === "true";
     const taskFlags = {
+      allowComments: task.allowComments,
       requireAiForComments: task.requireAiForComments,
       targetedComments: task.targetedComments,
     };
     const policy = await resolveCommentPolicy(taskFlags, { campaignId, log: logger, label: `social-chain:${taskId}:policy` });
+    const allowComments = policy.allowComments;
     const requireAiForComments = policy.requireAiForComments;
     const targetedComments = policy.targetedComments;
     const messageText = task.messageText || task.commentText || task.comment || "";
@@ -179,6 +181,7 @@ async function processTask(task) {
           maxRepliesPerPost,
           stopAfterHours,
           socialStrategyPrompt,
+          allowComments,
           requireAiForComments,
           targetedComments,
           taskId: `${taskId}-search`,
@@ -261,6 +264,7 @@ async function processTask(task) {
             messageText,
             stopAfterHours,
             maxRepliesPerPost,
+            allowComments,
             requireAiForComments,
             targetedComments,
             socialStrategyPrompt,
@@ -294,6 +298,7 @@ async function processTask(task) {
         stopAfterHours,
         maxEngagements: 20,
         maxRepliesPerPost,
+        allowComments,
         requireAiForComments,
         socialStrategyPrompt,
       });

@@ -1,7 +1,8 @@
 // ==================== CENTRAL COMMENT POLICY ====================
-// Single source of truth for the two campaign comment toggles:
-//   requireAiForComments — never post non-AI comment/reply/DM text
-//   targetedComments     — AI screens targets before replying/messaging
+// Single source of truth for the campaign comment toggles:
+//   allowComments         — master switch; false disables every comment/reply action
+//   requireAiForComments  — never post non-AI comment/reply/DM text
+//   targetedComments      — AI screens targets before replying/messaging
 //
 // Every interaction entry point (search/page/activities/inbox/social-chain/
 // workflow) resolves its policy through this module. Tasks created by
@@ -25,17 +26,20 @@ export function parseFlag(value) {
  * back to the campaign settings row, then to OFF/default.
  *
  * @param {object} source - task payload / opts
- * @param {object} options - { campaignId, log, label }
- * @returns {Promise<{requireAiForComments:boolean, targetedComments:boolean, source:string}>}
+ * @param {object} options - { campaignId, log, label, applyAllowComments }
+ *   applyAllowComments=false is used by DM/inbox flows: comments master OFF
+ *   must not disable direct-message behavior.
+ * @returns {Promise<{allowComments:boolean, gateComments:boolean, requireAiForComments:boolean, targetedComments:boolean, source:string}>}
  */
 export async function resolveCommentPolicy(source = {}, options = {}) {
-    const { campaignId = null, log = null, label = 'policy' } = options;
+    const { campaignId = null, log = null, label = 'policy', applyAllowComments = true } = options;
     const has = (k) => Object.prototype.hasOwnProperty.call(source || {}, k) && source[k] !== undefined && source[k] !== null && String(source[k]).trim() !== '';
+    const hasAllow = has('allowComments');
     const hasRequire = has('requireAiForComments');
     const hasTargeted = has('targetedComments');
 
     let settings = null;
-    if ((!hasRequire || !hasTargeted) && campaignId) {
+    if ((!hasAllow || !hasRequire || !hasTargeted) && campaignId) {
         try {
             const cached = policyCache.get(campaignId);
             if (cached && (Date.now() - cached.at) < POLICY_CACHE_MS) {
@@ -46,7 +50,7 @@ export async function resolveCommentPolicy(source = {}, options = {}) {
                 // Legacy rows kept these toggles in the context column only.
                 // Fall back there so an old campaign still honors its choices.
                 if (settings) {
-                    for (const key of ['requireAiForComments', 'targetedComments']) {
+                    for (const key of ['allowComments', 'requireAiForComments', 'targetedComments']) {
                         if (settings[key] !== undefined) continue;
                         try {
                             const rawContext = result?.campaignRow?.[String(result.headers || []).findIndex(h => String(h).trim().toLowerCase() === 'context')];
@@ -62,25 +66,49 @@ export async function resolveCommentPolicy(source = {}, options = {}) {
         }
     }
 
-    const requireAiForComments = hasRequire
+    // Existing campaigns have no allowComments key. Default ON so the master
+    // switch is additive and never silently stops a currently-working campaign.
+    const allowComments = hasAllow
+        ? parseFlag(source.allowComments)
+        : (settings && settings.allowComments !== undefined ? parseFlag(settings.allowComments) : true);
+    const requireStored = hasRequire
         ? parseFlag(source.requireAiForComments)
         : parseFlag(settings?.requireAiForComments);
-    const targetedComments = hasTargeted
+    const targetedStored = hasTargeted
         ? parseFlag(source.targetedComments)
         : parseFlag(settings?.targetedComments);
+    const gateComments = applyAllowComments && !allowComments;
+    const requireAiForComments = gateComments ? false : requireStored;
+    const targetedComments = gateComments ? false : targetedStored;
 
-    const sourceName = (hasRequire && hasTargeted) ? 'task' : (settings ? 'sheet' : 'default');
-    log?.info?.(`[${label}] requireAiForComments=${requireAiForComments ? 'ON' : 'OFF'} targetedComments=${targetedComments ? 'ON' : 'OFF'} source=${sourceName}${campaignId ? ` campaign=${campaignId}` : ''}`);
-    return { requireAiForComments, targetedComments, source: sourceName };
+    const sourceName = (hasAllow && hasRequire && hasTargeted) ? 'task' : (settings ? 'sheet' : 'default');
+    log?.info?.(`[${label}] allowComments=${allowComments ? 'ON' : 'OFF'} requireAiForComments=${requireAiForComments ? 'ON' : 'OFF'} targetedComments=${targetedComments ? 'ON' : 'OFF'}${gateComments ? ' (comments disabled by master)' : ''} source=${sourceName}${campaignId ? ` campaign=${campaignId}` : ''}`);
+    return { allowComments, gateComments, requireAiForComments, targetedComments, source: sourceName };
 }
 
-/** Synchronous convenience for places that already carry both explicit flags. */
+/** Synchronous convenience for places that already carry explicit flags. */
 export function policyFromFlags(source = {}) {
+    const allowComments = source.allowComments === undefined || source.allowComments === null || String(source.allowComments).trim() === ''
+        ? true
+        : parseFlag(source.allowComments);
+    const gateComments = !allowComments;
     return {
-        requireAiForComments: parseFlag(source.requireAiForComments),
-        targetedComments: parseFlag(source.targetedComments),
+        allowComments,
+        gateComments,
+        requireAiForComments: gateComments ? false : parseFlag(source.requireAiForComments),
+        targetedComments: gateComments ? false : parseFlag(source.targetedComments),
         source: 'task',
     };
 }
 
-export default { resolveCommentPolicy, policyFromFlags, parseFlag };
+/** Base action names that produce public comments/replies (DMs excluded). */
+export function isCommentAction(action) {
+    const a = String(action || '').toLowerCase();
+    return a === 'comment' || a === 'commentcomment' || a === 'commentstory';
+}
+
+export function canComment(policy, action = 'comment') {
+    return !policy?.gateComments && !!policy?.allowComments && isCommentAction(action);
+}
+
+export default { resolveCommentPolicy, policyFromFlags, parseFlag, isCommentAction, canComment };
