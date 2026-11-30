@@ -1,8 +1,8 @@
-﻿import { spawn } from "child_process";
-import fs from "fs";
+﻿import fs from "fs";
 import path from "path";
 import axios from "axios";
 import { execSync } from "child_process";
+import tunnelProcess from "./tunnelProcess.cjs";
 
 const LOG_FILE = path.resolve(process.cwd(), "serverless-cloudflared.log");
 
@@ -74,13 +74,12 @@ export async function startServerlessTunnel() {
     // Use existing URL if already present (e.g. launcher started tunnel)
     let url = getTryCfUrl();
     if (!url) {
-      console.log(`[serverless-tunnel] Starting cloudflared tunnel -> http://127.0.0.1:3001 (SERVERLESS_ID=${process.env.SERVERLESS_ID || "serverless4"})`);
-      const proc = spawn("cloudflared", ["tunnel", "--url", "http://127.0.0.1:3001", "--logfile", LOG_FILE, "--loglevel", "info"], {
-        cwd: process.cwd(), shell: true, stdio: "ignore",
-      });
-      proc.on("error", (err) => console.warn("[serverless-tunnel] spawn error:", err.message));
+      const managed = tunnelProcess.ensureSingleTunnel(3001, { logFile: LOG_FILE, logger: console });
+      console.log(`[serverless-tunnel] cloudflared ${managed.started ? "started" : "reused"} for port 3001 (PID ${managed.pid}; SERVERLESS_ID=${process.env.SERVERLESS_ID || "serverless4"})`);
       console.log("[serverless-tunnel] Waiting for tunnel URL...");
       url = await waitForTunnelUrl();
+    } else {
+      tunnelProcess.cleanDuplicateTunnels(3001, console);
     }
     if (url) {
       console.log("[serverless-tunnel] Found tunnel URL: " + url);

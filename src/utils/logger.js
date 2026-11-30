@@ -1,17 +1,25 @@
 import fs from 'fs';
 import path from 'path';
+import consolePolicy from './consolePolicy.cjs';
 
 const LOG_FILE = path.join(process.cwd(), 'engine.log');
 const LOG_DIR = path.join(process.cwd(), 'logs');
 const isProduction = process.env.NODE_ENV === 'production';
 const isDev = !isProduction;
+const isSilent = consolePolicy.isSilent();
 
-const LOG_LEVEL = (process.env.LOG_LEVEL || (isProduction ? 'warn' : 'info')).toLowerCase();
+const LOG_LEVEL = isSilent ? 'error' : (process.env.LOG_LEVEL || (isProduction ? 'warn' : 'info')).toLowerCase();
 const LEVEL_PRIORITY = { error: 0, warn: 1, info: 2, debug: 3 };
 const currentPriority = LEVEL_PRIORITY[LOG_LEVEL] ?? 2;
 
 function shouldLog(level) {
     return (LEVEL_PRIORITY[level] ?? 2) <= currentPriority;
+}
+
+function isSilentNoise(message, args) {
+    if (!isSilent) return false;
+    const text = args.length ? `${message} ${args.map(a => String(a)).join(' ')}` : String(message || '');
+    return consolePolicy.isBenignLogMessage(text);
 }
 
 // --- Dev-only: clear logs on server restart ---
@@ -36,7 +44,7 @@ if (isDev && !globalThis.__engineLogTruncated) {
 }
 
 // --- Async file write (production too, so visible/headless runs are inspectable) ---
-const MAX_LOG_BYTES = 20 * 1024 * 1024;
+const MAX_LOG_BYTES = (isSilent ? 2 : 20) * 1024 * 1024;
 
 function ensureLogDir() {
     try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch {}
@@ -75,6 +83,7 @@ function formatLine(level, message, args) {
 }
 
 function logToEngine(level, message, args) {
+    if (isSilentNoise(message, args)) return;
     const line = formatLine(level, message, args);
     appendToFile(LOG_FILE, line);
 }
@@ -84,26 +93,26 @@ const logger = {
     infoEnabled: () => shouldLog('info'),
 
     info(message, ...args) {
-        if (!shouldLog('info')) return;
-        console.log(`[INFO] ${new Date().toISOString()} - ${message}`, ...args);
+        if (!shouldLog('info') || isSilentNoise(message, args)) return;
+        if (!isSilent) console.log(`[INFO] ${new Date().toISOString()} - ${message}`, ...args);
         logToEngine('INFO', message, args);
     },
 
     error(message, error) {
-        if (!shouldLog('error')) return;
-        console.error(`[ERROR] ${new Date().toISOString()} - ${message}`, '\nError:', error);
+        if (!shouldLog('error') || isSilentNoise(message, [error])) return;
+        if (!isSilent) console.error(`[ERROR] ${new Date().toISOString()} - ${message}`, '\nError:', error);
         logToEngine('ERROR', message, [error]);
     },
 
     warn(message, ...args) {
-        if (!shouldLog('warn')) return;
-        console.warn(`[WARN] ${new Date().toISOString()} - ${message}`, ...args);
+        if (!shouldLog('warn') || isSilentNoise(message, args)) return;
+        if (!isSilent) console.warn(`[WARN] ${new Date().toISOString()} - ${message}`, ...args);
         logToEngine('WARN', message, args);
     },
 
     debug(message, ...args) {
-        if (!shouldLog('debug')) return;
-        console.debug(`[DEBUG] ${new Date().toISOString()} - ${message}`, ...args);
+        if (!shouldLog('debug') || isSilentNoise(message, args)) return;
+        if (!isSilent) console.debug(`[DEBUG] ${new Date().toISOString()} - ${message}`, ...args);
         logToEngine('DEBUG', message, args);
     },
 
@@ -114,11 +123,11 @@ const logger = {
     child({ campaignId, stage }) {
         const tag = stage ? `[${stage}]` : '';
         const log = (level, message, args) => {
-            if (!shouldLog(level.toLowerCase())) return;
+            if (!shouldLog(level.toLowerCase()) || isSilentNoise(message, args)) return;
             const tagged = tag ? `${tag} ${message}` : message;
             // Console
             const consoleFn = { INFO: console.log, WARN: console.warn, ERROR: console.error, DEBUG: console.debug }[level];
-            if (consoleFn) {
+            if (consoleFn && !isSilent) {
                 consoleFn(`[${level}] ${new Date().toISOString()} - ${tagged}`, ...args);
             }
             // Central engine log (single source of truth)

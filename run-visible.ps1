@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+$env:WEBFIXX_SILENT = 'false'
 
 $env:Path = 'C:\Program Files\nodejs;C:\Program Files (x86)\cloudflared;' + (Join-Path $env:APPDATA 'npm') + ';' + $env:Path
 $env:CHROME_PATH = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
@@ -21,6 +22,8 @@ foreach ($name in 'SCRIPT_URL', 'SCRIPT_KEY', 'OPENCODE_SERVER_PASSWORD') {
     throw "Required environment variable $name is missing from .env."
   }
 }
+# Visible mode must keep diagnostics even if .env contains a stale silent flag.
+$env:WEBFIXX_SILENT = 'false'
 
 $npm = 'C:\Program Files\nodejs\npm.cmd'
 $node = 'C:\Program Files\nodejs\node.exe'

@@ -1,7 +1,9 @@
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
-const { spawn, execSync } = require('child_process');
+const tunnelProcess = require('./src/utils/tunnelProcess.cjs');
+const consolePolicy = require('./src/utils/consolePolicy.cjs');
+consolePolicy.installSilentConsole();
 
 // Load .env
 try {
@@ -22,7 +24,35 @@ const CF_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/gi;
 let opencodeSettingsUtil = null;
 try { opencodeSettingsUtil = require('./src/utils/opencodeSettings'); } catch (e) { console.warn('[tunnel-healer] opencodeSettings util unavailable:', e.message); }
 
-function log(...args) { console.log('[tunnel-healer]', new Date().toISOString(), ...args); }
+const SILENT = consolePolicy.isSilent();
+const seriousCooldown = new Map();
+let engineDownStreak = 0;
+let opencodeDownStreak = 0;
+function log(...args) {
+  if (SILENT) return;
+  console.log('[tunnel-healer]', new Date().toISOString(), ...args);
+}
+function serious(key, ...args) {
+  const message = args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ');
+  if (!SILENT) { console.error('[tunnel-healer]', new Date().toISOString(), ...args); return; }
+  const last = seriousCooldown.get(key) || 0;
+  if (Date.now() - last < 30 * 60 * 1000) return;
+  seriousCooldown.set(key, Date.now());
+  consolePolicy.appendSeriousError('[tunnel-healer]', `${key}: ${message}`);
+}
+
+// Only one healer may reconcile the same server row. Without this, duplicate
+// healer processes restart each other's cloudflared tunnels in a loop.
+const singleton = tunnelProcess.acquireSingletonLock(`tunnel-healer-${SERVERLESS_ID}`);
+if (!singleton.acquired) {
+  log(`Another live tunnel-healer PID ${singleton.pid} already owns ${SERVERLESS_ID}; exiting duplicate instance.`);
+  process.exit(0);
+}
+process.on('exit', () => singleton.release());
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => { singleton.release(); process.exit(signal === 'SIGINT' ? 130 : 143); });
+}
+
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 function normUrl(u) { return String(u || '').trim().replace(/\/+$/, ''); }
 function hasUrl(v) { return /^https?:\/\//i.test(String(v || '').trim()); }
@@ -99,6 +129,28 @@ async function pingOpencodeUrl(url, timeoutMs = 8000) {
 async function pingLocalhostServerless() { return pingServerlessUrl(`http://localhost:${SL_PORT}`, 5000); }
 async function pingLocalhostOpencode() { return pingOpencodeUrl(`http://localhost:${OP_PORT}`, 5000); }
 
+async function pingLocalServerlessWithDiagnostics() {
+  const result = await pingLocalhostServerless();
+  if (!result.ok) {
+    engineDownStreak++;
+    const info = tunnelProcess.getListenerInfo(SL_PORT);
+    log(`engine_local_health_failed port=${SL_PORT} pid=${info?.pid || 'none'} reason=${result.reason} command=${String(info?.command || '').slice(0, 140)}`);
+    if (engineDownStreak >= 3) serious('engine-down', `port=${SL_PORT} pid=${info?.pid || 'none'} reason=${result.reason} streak=${engineDownStreak}`);
+  } else engineDownStreak = 0;
+  return result;
+}
+
+async function pingLocalOpencodeWithDiagnostics() {
+  const result = await pingLocalhostOpencode();
+  if (!result.ok) {
+    opencodeDownStreak++;
+    const info = tunnelProcess.getListenerInfo(OP_PORT);
+    log(`opencode_local_health_failed port=${OP_PORT} pid=${info?.pid || 'none'} reason=${result.reason} command=${String(info?.command || '').slice(0, 140)}`);
+    if (opencodeDownStreak >= 3) serious('opencode-down', `port=${OP_PORT} pid=${info?.pid || 'none'} reason=${result.reason} streak=${opencodeDownStreak}`);
+  } else opencodeDownStreak = 0;
+  return result;
+}
+
 function getTryCfUrlsFromLog(logFile) {
   try {
     if (!fs.existsSync(logFile)) return [];
@@ -164,33 +216,11 @@ async function getOpencodeSettingsState() {
 }
 
 function listManagedCloudflaredPids(port) {
-  const pids = new Set();
-  try {
-    if (process.platform === 'win32') {
-      // Use PowerShell CIM to find cloudflared processes targeting this localhost port
-      const cmd = `powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'cloudflared.exe' -and $_.CommandLine -match 'tunnel' -and $_.CommandLine -match 'http://(127\\.0\\.0\\.1|localhost):${port}(\\s|$|\")' } | Select-Object -ExpandProperty ProcessId"`;
-      const out = execSync(cmd, { stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 }).toString();
-      out.split(/\r?\n/).map(s => s.trim()).filter(Boolean).forEach(x => pids.add(Number(x)));
-    } else {
-      const out = execSync(`pgrep -f "cloudflared.*http://(127\\.0\\.0\\.1|localhost):${port}" || true`, { stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 }).toString();
-      out.split(/\r?\n/).map(s => s.trim()).filter(Boolean).forEach(x => pids.add(Number(x)));
-    }
-  } catch {}
-  return [...pids].filter(n => Number.isFinite(n) && n > 0);
+  return tunnelProcess.listTunnelPids(port);
 }
 
 function stopManagedCloudflared(port) {
-  const pids = listManagedCloudflaredPids(port);
-  for (const pid of pids) {
-    try {
-      if (process.platform === 'win32') execSync(`taskkill /PID ${pid} /F`, { stdio: 'ignore', timeout: 10000 });
-      else process.kill(pid, 'SIGTERM');
-      log(`Stopped managed cloudflared for port ${port} (PID ${pid})`);
-    } catch (e) {
-      log(`Failed to stop cloudflared PID ${pid} for port ${port}: ${e.message}`);
-    }
-  }
-  return pids.length;
+  return tunnelProcess.stopTunnelProcesses(port, console).length;
 }
 
 async function waitForNewDistinctUrl(logFile, beforeUrlsSet, avoidUrlsSet, timeoutMs = 90000) {
@@ -215,16 +245,8 @@ async function restartCloudflaredForPort(logFile, port, { avoidUrl } = {}) {
   const before = new Set(getTryCfUrlsFromLog(logFile).map(normUrl));
   stopManagedCloudflared(port);
   await sleep(2000);
-  fs.mkdirSync(path.dirname(logFile), { recursive: true });
-  const out = fs.openSync(logFile, 'a');
-  const proc = spawn(CLOUDFLARED_BIN, ['tunnel', '--url', `http://127.0.0.1:${port}`, '--logfile', logFile, '--loglevel', 'info'], {
-    detached: true,
-    stdio: ['ignore', out, out],
-    windowsHide: true,
-  });
-  try { fs.closeSync(out); } catch {}
-  try { proc.unref(); } catch {}
-  log(`cloudflared spawned (PID ${proc.pid}) for port ${port}`);
+  const started = tunnelProcess.ensureSingleTunnel(port, { bin: CLOUDFLARED_BIN, logFile, logger: console });
+  log(`cloudflared ready (PID ${started.pid}, started=${started.started}) for port ${port}`);
   const avoid = new Set([normUrl(avoidUrl)].filter(Boolean));
   const newUrl = await waitForNewDistinctUrl(logFile, before, avoid, 90000);
   return newUrl ? normUrl(newUrl) : null;
@@ -241,7 +263,7 @@ async function syncServerlessLink(serverlessId, url, { status = 'ACTIVE', health
     data,
   }, { retries: 2 });
   if (res && res.success) log(`links.${serverlessId} synced`, JSON.stringify(data));
-  else log(`links.${serverlessId} sync failed:`, JSON.stringify(res));
+  else serious('links-sync-failed', `links.${serverlessId} sync failed:`, JSON.stringify(res));
   return !!(res && res.success);
 }
 
@@ -253,7 +275,7 @@ async function markServerlessFailed(serverlessId, reason) {
     data: { severlessStatus: 'FAILED', severlessHealth: 'DOWN', severlessHealthReason: String(reason || 'localhost_down') },
   }, { retries: 2 });
   if (res && res.success) log(`links.${serverlessId} marked FAILED/DOWN (${reason || 'localhost_down'})`);
-  else log(`links.${serverlessId} mark FAILED failed:`, JSON.stringify(res));
+  else serious('links-mark-failed', `links.${serverlessId} mark FAILED failed:`, JSON.stringify(res));
   return !!(res && res.success);
 }
 
@@ -265,10 +287,10 @@ async function syncOpencodeSettings(aiBaseUrl, { status = 'ACTIVE', reason } = {
   if (pwd) data.aiKey = pwd;
   try {
     const res = await opencodeSettingsUtil.syncOpencodeRowForServer(data, { serverlessId: SERVERLESS_ID, label: 'tunnel-healer' });
-    if (!res || res.ok === false) log('opencode SETTINGS sync failed:', JSON.stringify(res));
+    if (!res || res.ok === false) serious('opencode-settings-sync-failed', 'opencode SETTINGS sync failed:', JSON.stringify(res));
     return res || { ok: false, error: 'unknown' };
   } catch (e) {
-    log('opencode SETTINGS sync exception:', e.message);
+    serious('opencode-settings-sync-exception', 'opencode SETTINGS sync exception:', e.message);
     return { ok: false, error: e.message };
   }
 }
@@ -295,7 +317,7 @@ async function healServerlessTunnel(opCurrentUrl) {
 
   if (!currentUrl) {
     // No URL known: if localhost is alive, try to discover/restart tunnel and publish
-    const local = await pingLocalhostServerless();
+    const local = await pingLocalServerlessWithDiagnostics();
     if (local.ok) {
       const avoid = new Set([normUrl(opCurrentUrl)].filter(Boolean));
       const latest = getLatestTryCfUrl(logFile);
@@ -311,7 +333,7 @@ async function healServerlessTunnel(opCurrentUrl) {
   }
 
   const pub = await pingServerlessUrl(currentUrl);
-  const local = await pingLocalhostServerless();
+  const local = await pingLocalServerlessWithDiagnostics();
 
   if (pub.ok) {
     // Reachable: reconcile stale FAILED/DOWN to ACTIVE/OK
@@ -331,7 +353,7 @@ async function healServerlessTunnel(opCurrentUrl) {
   // localhost alive but public tunnel dead/unhealthy -> heal cloudflared tunnel
   const newUrl = await restartCloudflaredForPort(logFile, SL_PORT, { avoidUrl: opCurrentUrl });
   if (!newUrl) {
-    log(`links.${SERVERLESS_ID} failed to obtain new serverless cloudflared URL`);
+    serious('serverless-tunnel-no-url', `links.${SERVERLESS_ID} failed to obtain new serverless cloudflared URL`);
     return;
   }
   const verify = await pingServerlessUrl(newUrl);
@@ -344,7 +366,7 @@ async function healOpencodeTunnel(serverlessCurrentUrl) {
   const state = await getOpencodeSettingsState();
   if (!state.ok) {
     // Still do a localhost sanity log
-    const local = await pingLocalhostOpencode();
+    const local = await pingLocalOpencodeWithDiagnostics();
     if (!local.ok) log(`WARNING: opencode localhost:${OP_PORT} unreachable (${local.reason}); SETTINGS sync skipped (${state.error || 'unresolved'})`);
     else log(`opencode localhost:${OP_PORT} up but SETTINGS row unresolved/skipped (${state.error || 'unresolved'})`);
     return state;
@@ -354,7 +376,7 @@ async function healOpencodeTunnel(serverlessCurrentUrl) {
   const currentStatus = String(state.aiStatus || '').trim().toUpperCase();
   const logFile = path.join(__dirname, 'cloudflared.log');
   const pub = hasUrl(currentUrl) ? await pingOpencodeUrl(currentUrl) : { ok: false, reason: 'missing_or_invalid_url' };
-  const local = await pingLocalhostOpencode();
+  const local = await pingLocalOpencodeWithDiagnostics();
 
   if (pub.ok) {
     if (currentStatus !== 'ACTIVE') {
@@ -372,7 +394,7 @@ async function healOpencodeTunnel(serverlessCurrentUrl) {
 
   const newUrl = await restartCloudflaredForPort(logFile, OP_PORT, { avoidUrl: serverlessCurrentUrl });
   if (!newUrl) {
-    log(`opencode ${SERVERLESS_ID} failed to obtain new cloudflared URL`);
+    serious('opencode-tunnel-no-url', `opencode ${SERVERLESS_ID} failed to obtain new cloudflared URL`);
     await syncOpencodeSettings(currentUrl, { status: 'FAILED', reason: 'tunnel_restart_no_url' });
     return { ...state, aiBaseUrl: currentUrl };
   }
@@ -398,15 +420,21 @@ async function runCycle() {
     const serverlessUrlAfter = normUrl((linksRowAfter && linksRowAfter.severlessURL) || serverlessUrl);
     await healOpencodeTunnel(serverlessUrlAfter);
   } catch (e) {
-    log('Cycle error:', e && e.message ? e.message : e);
+    serious('cycle-error', 'Cycle error:', e && e.message ? e.message : e);
   }
   log('--- Health check cycle end ---');
 }
 
+// Clean up any legacy duplicate tunnels left by older spawn paths.
+for (const port of [SL_PORT, OP_PORT]) {
+  const kept = tunnelProcess.cleanDuplicateTunnels(port, console);
+  if (kept) log(`cloudflared dedupe port=${port} kept PID ${kept.pid}`);
+}
+
 // Run immediately, then on interval
-runCycle().catch(e => log('Cycle error:', e && e.message ? e.message : e));
+runCycle().catch(e => serious('cycle-error', 'Cycle error:', e && e.message ? e.message : e));
 setInterval(() => {
-  runCycle().catch(e => log('Cycle error:', e && e.message ? e.message : e));
+  runCycle().catch(e => serious('cycle-error', 'Cycle error:', e && e.message ? e.message : e));
 }, CHECK_INTERVAL_MS);
 
 log(`Started. Checking ${SERVERLESS_ID} every ${CHECK_INTERVAL_MS / 1000}s (ports ${SL_PORT}/${OP_PORT}).`);

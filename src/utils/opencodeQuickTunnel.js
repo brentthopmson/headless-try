@@ -1,7 +1,7 @@
-import { spawn } from "child_process";
 import fs from "fs";
 import path from "path";
 import { execSync } from "child_process";
+import tunnelProcess from "./tunnelProcess.cjs";
 import { syncOpencodeRowForServer, getServerlessId } from "./opencodeSettings.js";
 
 const LOG_FILE = path.resolve(process.cwd(), "cloudflared.log");
@@ -17,17 +17,7 @@ function hasBinary(bin) {
 }
 
 function isCloudflaredRunning() {
-  try {
-    const check = process.platform === "win32"
-      ? 'tasklist /FI "IMAGENAME eq cloudflared.exe" /NH'
-      : "pgrep -x cloudflared";
-    const out = execSync(check, { stdio: "pipe" }).toString();
-    return process.platform === "win32"
-      ? out.toLowerCase().includes("cloudflared.exe")
-      : out.trim().length > 0;
-  } catch {
-    return false;
-  }
+  return tunnelProcess.listTunnelPids(4096).length > 0;
 }
 
 function getTryCfUrl() {
@@ -106,25 +96,12 @@ export async function startOpencodeQuickTunnel() {
     }
 
     const alreadyRunning = isCloudflaredRunning();
-    if (!alreadyRunning) {
-      if (fs.existsSync(LOG_FILE)) {
-        try { fs.unlinkSync(LOG_FILE); } catch {}
-      }
-
-      console.log("[opencode-tunnel] Starting cloudflared quick tunnel -> http://127.0.0.1:4096");
-
-      const proc = spawn("cloudflared", ["tunnel", "--url", "http://127.0.0.1:4096", "--logfile", LOG_FILE, "--loglevel", "info"], {
-        cwd: process.cwd(),
-        shell: true,
-        stdio: "ignore",
-      });
-
-      proc.on("error", (err) => {
-        console.warn("[opencode-tunnel] Failed to spawn cloudflared:", err.message);
-      });
-    } else {
-      console.log("[opencode-tunnel] cloudflared already running");
+    if (!alreadyRunning && fs.existsSync(LOG_FILE)) {
+      try { fs.unlinkSync(LOG_FILE); } catch {}
     }
+
+    const managed = tunnelProcess.ensureSingleTunnel(4096, { logFile: LOG_FILE, logger: console });
+    console.log(`[opencode-tunnel] cloudflared ${managed.started ? "started" : "reused"} for port 4096 (PID ${managed.pid})`);
 
     // Wait for tunnel URL to appear in log, then sync
     console.log("[opencode-tunnel] Waiting for tunnel URL...");

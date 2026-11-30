@@ -1,4 +1,8 @@
-﻿export async function register() {
+﻿// Install before any boot/route module can call console.*.
+const { installSilentConsole } = require('./src/utils/consolePolicy.cjs');
+installSilentConsole();
+
+export async function register() {
   console.log("[instrumentation] register() called, NEXT_RUNTIME =", process.env.NEXT_RUNTIME);
   if (process.env.NEXT_RUNTIME === "nodejs") {
     console.log("[boot] Initializing opencode + serverless integration...");

@@ -1,4 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
+$env:WEBFIXX_SILENT = 'true'
 
 $env:Path = 'C:\Program Files\nodejs;C:\Program Files (x86)\cloudflared;' + (Join-Path $env:APPDATA 'npm') + ';' + $env:Path
 $env:CHROME_PATH = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
@@ -15,6 +16,8 @@ if (Test-Path $envFile) {
     }
   }
 }
+# Silent is a launcher invariant; do not let a stale .env value override it.
+$env:WEBFIXX_SILENT = 'true'
 
 foreach ($name in 'SCRIPT_URL', 'SCRIPT_KEY', 'OPENCODE_SERVER_PASSWORD') {
   if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name, 'Process'))) {
@@ -177,13 +180,13 @@ try {
   Pop-Location
 }
 
-Write-Host '[launcher] Starting tunnel healer background process...'
-$healerLog = Join-Path $PSScriptRoot 'tunnel-healer.out.log'
-$healerErrLog = Join-Path $PSScriptRoot 'tunnel-healer.err.log'
-Remove-Item -Force $healerLog, $healerErrLog -ErrorAction SilentlyContinue
+Write-Host '[launcher] Starting tunnel healer background process (silent)...'
+Remove-Item -Force (Join-Path $PSScriptRoot 'tunnel-healer.out.log'), (Join-Path $PSScriptRoot 'tunnel-healer.err.log') -ErrorAction SilentlyContinue
+# The healer installs the silent console policy itself. No stdout/stderr
+# redirection means no growing tunnel-healer.out.log; serious errors go only
+# to logs/silent-error.log through the central policy.
 $healerProcess = Start-Process -FilePath $node `
   -ArgumentList @('tunnel-healer.js') `
-  -WorkingDirectory $PSScriptRoot -WindowStyle Hidden `
-  -RedirectStandardOutput $healerLog -RedirectStandardError $healerErrLog -PassThru
+  -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
 
 Write-Host "[launcher] Ready: OpenCode PID $($opencodeProcess.Id), server PID $($serverProcess.Id), healer PID $($healerProcess.Id)."

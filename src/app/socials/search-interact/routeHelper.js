@@ -381,6 +381,36 @@ export async function runSearchInteractEngagement(page, opts) {
         logger.info(`[engage:${taskId}] No permitted actions remain — stopping run (rest: ${stopType}).`);
         return true;
     };
+
+    // TikTok viability rule: a post like is only useful if the account can still
+    // perform a comment-thread interaction (like a comment, or reply when public
+    // comments are enabled). When that is gone, stop before burning more post
+    // likes. Other platforms keep liking posts normally.
+    const tiktokInteractionUnavailable = async () => {
+        if (String(platform || '').toLowerCase() !== 'tiktok') return null;
+        const likeCGate = await checkGate(platform, profileId, 'likeComment').catch(e => ({ allowed: false, reason: e?.message || 'gate_error' }));
+        if (!likeCGate.allowed) markActionExhausted('likeComment', likeCGate.stopType, likeCGate.reason);
+        const likeCommentAvailable = !actionExhausted.likeComment && likeCGate.allowed;
+        let replyGate = null;
+        let commentCommentAvailable = false;
+        if (allowComments) {
+            replyGate = await checkGate(platform, profileId, 'commentComment').catch(e => ({ allowed: false, reason: e?.message || 'gate_error' }));
+            if (!replyGate.allowed) markActionExhausted('commentComment', replyGate.stopType, replyGate.reason);
+            commentCommentAvailable = !actionExhausted.commentComment && replyGate.allowed;
+        }
+        if (likeCommentAvailable || commentCommentAvailable) return null;
+        return `likeComment=${likeCGate.reason || 'exhausted'}; commentComment=${allowComments ? (replyGate?.reason || 'exhausted') : 'disabled_by_policy'}`;
+    };
+    const enforceTikTokInteractionViability = async (where, meta = {}) => {
+        if (stopType) return true;
+        const reason = await tiktokInteractionUnavailable();
+        if (!reason) return false;
+        stopType = 'hourly';
+        stopReason = `tiktok_comment_interaction_unavailable (${reason})`;
+        results.push({ ...meta, status: 'rate_limited', reason: stopReason });
+        logger.info(`[engage:${taskId}] TikTok comment interaction unavailable at ${where} (${reason}) — resting account ${profileId || 'unknown'}; no further post likes.`);
+        return true;
+    };
     // Tags fully iterated this run (no stop hit mid-keyword). The caller marks
     // these 'done' so a resumed run only processes still-pending tags.
     const completedKeywords = [];
@@ -693,6 +723,7 @@ export async function runSearchInteractEngagement(page, opts) {
         if (stopType) break;
         if (checkTimeStop()) break;
         if (await checkUserPause(`keyword "${keyword}"`)) break;
+        if (await enforceTikTokInteractionViability(`keyword "${keyword}"`, { keyword })) break;
         try {
             // ---- Search ----
             logger.info(`[engage:${taskId}] Searching: "${keyword}"`);
@@ -888,6 +919,8 @@ export async function runSearchInteractEngagement(page, opts) {
                     // composer and silently swallows replies — dismiss it up front.
                     await dismissCookieBanner(page, `[engage:${taskId}]`);
 
+                    if (await enforceTikTokInteractionViability(`post ${rIdx + 1}`, { keyword, url: video.url, author: video.author })) break;
+
                     // ---- Like the post ----
                     // DOM main-like check is independent of post-like quota: if already liked, skip the
                     // ENTIRE post (no like toggle, no comments/AI/replies). Post-like quota exhaustion
@@ -1058,6 +1091,28 @@ export async function runSearchInteractEngagement(page, opts) {
                     let targetScreen = null; // central AI screening result (when targetedComments ON)
                     let analysisMode = 'text';
                     let caption = '';
+                    if (!allowComments) {
+                        // LIKE-ONLY FAST PATH: comments/replies are disabled by the
+                        // master switch, so do not spend time/tokens analyzing the
+                        // post with AI. We still extract comments for comment likes.
+                        try {
+                            const descText = await page.evaluate((sel) => {
+                                const el = document.querySelector(sel);
+                                return el ? el.textContent.trim() : '';
+                            }, s.browseDesc || '[data-e2e="browse-desc"]').catch(() => '');
+                            caption = video.caption || descText || '';
+                            await pause(400, 800);
+                            const cExtractor = platformConfig.extractors?.comments;
+                            if (cExtractor) {
+                                const parseFunc = new Function('items', 'return (' + cExtractor.parseFunction + '\n)(items);');
+                                aiComments = await page.$$eval(cExtractor.selector, parseFunc).catch(() => []) || [];
+                            }
+                        } catch (e) {
+                            logger.warn(`[engage:${taskId}] like-only comment extraction failed: ${e.message}`);
+                        }
+                        analysisMode = 'like_only';
+                        logger.info(`[engage:${taskId}] allowComments=OFF — skipping AI post analysis (like-only mode; ${aiComments.length} comments available for likes).`);
+                    } else {
                     try {
                         const descText = await page.evaluate((sel) => {
                             const el = document.querySelector(sel);
@@ -1163,6 +1218,7 @@ export async function runSearchInteractEngagement(page, opts) {
                         analyzedVideo = video.caption || '';
                     }
                     logger.info(`[engage:${taskId}] AI analysis ready (mode=${analysisMode}, caption ${caption ? 'yes' : 'no'}, ${aiComments.length} comments in context).`);
+                    }
 
                     // ---- Central target screening (targetedComments toggle) ----
                     // One AI call decides which existing comments are on-target for
@@ -1194,7 +1250,7 @@ export async function runSearchInteractEngagement(page, opts) {
                         results.push({ keyword, url: video.url, author: video.author, status: 'comment_skipped_master_off', comment: '' });
                     }
                     if (skipMainCommentAction) {
-                        logger.info(`[engage:${taskId}] Post-comment action exhausted (${actionExhausted.comment.type}) — skipping main comment only.`);
+                        logger.info(`[engage:${taskId}] Post-comment action skipped (${actionExhausted.comment?.type || 'disabled by policy'}) — skipping main comment only.`);
                     } else {
                         const commentGate = await checkGate(platform, profileId, 'comment');
                         if (!commentGate.allowed) {

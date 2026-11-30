@@ -2224,6 +2224,23 @@ if (!String(settings.helperKeyword || "").trim()) {
             return st === 'network_error' || st === 'nav_failed' || st === 'page_unsettled' || (sub.keyword && st === 'failed') || (st === 'failed' && /open-failed/i.test(String(sub.reason || sub.error || '')));
           })
         );
+        // A rate-limited account is an ACCOUNT condition. The campaign should
+        // only rest when NO configured account remains usable; otherwise the
+        // other accounts keep running and the blocked one is skipped by its
+        // account gate next cycle.
+        let anyUsableAccount = false;
+        if (hasHourlyRateLimits) {
+            for (const pid of activeProfiles) {
+                try {
+                    const usage = await getAccountUsage(pid);
+                    const st = String(usage?.interactionStatus || '').trim().toUpperCase();
+                    if (st !== 'CANCELLED' && st !== 'WAITING' && st !== 'RATE_LIMITED') { anyUsableAccount = true; break; }
+                } catch { anyUsableAccount = true; break; } // unknown status → assume usable
+            }
+            log.info(` [campaign-rest] Rate-limit scope: usable accounts remaining=${anyUsableAccount ? 'yes' : 'no'} (${activeProfiles.length} configured)`);
+        }
+        const allAccountsRateLimited = hasHourlyRateLimits && !anyUsableAccount;
+
         // Pending-tag guard: tags never marked done (network/transient
         // failures) mean work remains. Never complete while pending tags
         // exist and time is left â€” rest and resume instead.
@@ -2268,7 +2285,12 @@ if (!String(settings.helperKeyword || "").trim()) {
 
         const totalActions = executionResults.reduce((acc, r) => acc + interactionActionsFromQuota(r?.quota), 0);
         const isZeroActionTransientFailure = totalActions === 0 && (hasNetworkErrors || failedCount > 0);
-        const shouldRest = hasHourlyRateLimits || hasNetworkErrors || isZeroActionTransientFailure || pendingTagCount > 0;
+        // Rate-limit-only stops rest the campaign only when every configured
+        // account is unavailable. Mixed/network/pending-tag stops still rest
+        // the whole campaign as before.
+        const rateLimitOnly = hasHourlyRateLimits && !hasNetworkErrors && !isZeroActionTransientFailure && pendingTagCount === 0;
+        const shouldRest = (rateLimitOnly ? allAccountsRateLimited : hasHourlyRateLimits)
+            || hasNetworkErrors || isZeroActionTransientFailure || pendingTagCount > 0;
 
         if (!pausedByAdmin && pendingTagCount > 0 && !settings.restUntil) {
           settings.restUntil = Date.now() + restDurations.errorMs;
@@ -2304,7 +2326,9 @@ if (!String(settings.helperKeyword || "").trim()) {
 
         const isNowExpired = durationExpiredMidRun || isDurationElapsed();
 
-        const limitReached = executedCount < pendingSocialTasks.length || (interactionLimit !== Infinity && executedCount >= interactionLimit) || hasHourlyRateLimits;
+        const limitReached = executedCount < pendingSocialTasks.length
+            || (interactionLimit !== Infinity && executedCount >= interactionLimit)
+            || (hasHourlyRateLimits && allAccountsRateLimited);
         let finalStatus = isNowExpired
           ? "completed"
           : (pausedByAdmin || allAccountsLoggedOut

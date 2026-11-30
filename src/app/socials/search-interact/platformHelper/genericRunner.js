@@ -247,6 +247,11 @@ export async function runGenericEngagement(page, opts) {
         // --- comments context (best-effort extract) ---
         await ensureCommentsVisibleGeneric(page, platformConfig, `[generic:${taskId}]`);
         const comments = await extractCommentsGeneric(page, platformConfig);
+        if (!allowComments) {
+            logger.info(`${label} allowComments=OFF — like-only mode, skipping comments analysis and reply waves.`);
+            results.push({ keyword: kw, url: v.url, author: v.author, status: 'comment_skipped_master_off', comment: '' });
+            return likeDone ? 'ok' : 'fail';
+        }
         const commentLines = comments.filter(c => c.text).slice(0, 10).map(c => `- ${c.username ? c.username + ': ' : ''}${String(c.text).slice(0, 200)}`).join('\n');
 
         // --- analyze: MEDIA first (prioritized), text (caption + comments) always kept ---
