@@ -231,12 +231,14 @@ async function waitForNewDistinctUrl(logFile, beforeUrlsSet, avoidUrlsSet, timeo
       const u = normUrl(urls[i]);
       if (!u) continue;
       if (avoidUrlsSet && avoidUrlsSet.has(u)) continue;
-      if (!beforeUrlsSet || !beforeUrlsSet.has(u) || i === urls.length - 1) return u;
+      // Only accept a URL that genuinely appeared AFTER this restart. The old
+      // `i === urls.length - 1` fallback re-published the previous dead URL.
+      if (!beforeUrlsSet || !beforeUrlsSet.has(u)) return u;
     }
     await sleep(2000);
   }
   const latest = getLatestTryCfUrl(logFile);
-  if (latest && !(avoidUrlsSet && avoidUrlsSet.has(latest))) return latest;
+  if (latest && (!beforeUrlsSet || !beforeUrlsSet.has(latest)) && !(avoidUrlsSet && avoidUrlsSet.has(latest))) return latest;
   return null;
 }
 
@@ -357,8 +359,14 @@ async function healServerlessTunnel(opCurrentUrl) {
     return;
   }
   const verify = await pingServerlessUrl(newUrl);
-  if (!verify.ok) log(`links.${SERVERLESS_ID} new URL verify not healthy yet (${verify.reason}); syncing anyway for propagation/retry`);
-  await syncServerlessLink(SERVERLESS_ID, newUrl, { status: 'ACTIVE', health: verify.ok ? 'OK' : 'UNKNOWN' });
+  if (!verify.ok) {
+    // Never publish an unverified URL: that is how the old stale URL stayed in
+    // the sheet and caused every GAS resume to fail with a DNS error.
+    log(`links.${SERVERLESS_ID} new URL not healthy (${verify.reason}); NOT syncing ${newUrl}`);
+    await markServerlessFailed(SERVERLESS_ID, `new_url_unhealthy:${verify.reason}`);
+    return;
+  }
+  await syncServerlessLink(SERVERLESS_ID, newUrl, { status: 'ACTIVE', health: 'OK' });
   await migrateCookieServerUrls(currentUrl, newUrl);
 }
 
@@ -399,8 +407,12 @@ async function healOpencodeTunnel(serverlessCurrentUrl) {
     return { ...state, aiBaseUrl: currentUrl };
   }
   const verify = await pingOpencodeUrl(newUrl);
-  if (!verify.ok) log(`opencode ${SERVERLESS_ID} new URL verify not healthy yet (${verify.reason}); syncing anyway`);
-  await syncOpencodeSettings(newUrl, { status: verify.ok ? 'ACTIVE' : 'ACTIVE', reason: verify.ok ? 'healed' : 'healed_unverified' });
+  if (!verify.ok) {
+    log(`opencode ${SERVERLESS_ID} new URL not healthy (${verify.reason}); NOT syncing ${newUrl}`);
+    await syncOpencodeSettings(currentUrl, { status: 'FAILED', reason: `new_url_unhealthy:${verify.reason}` });
+    return { ...state, aiBaseUrl: currentUrl };
+  }
+  await syncOpencodeSettings(newUrl, { status: 'ACTIVE', reason: 'healed' });
   return { ...state, aiBaseUrl: newUrl };
 }
 
