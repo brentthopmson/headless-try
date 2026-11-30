@@ -15,6 +15,9 @@ try {
 } catch {}
 
 const SERVERLESS_ID = (process.env.SERVERLESS_ID || 'serverless4').trim();
+// Stable public endpoint (Tailscale Funnel) — when set, serverless healing uses
+// this URL and never churns Cloudflare quick tunnels.
+const STABLE_SERVERLESS_URL = (process.env.SERVERLESS_STABLE_URL || '').replace(/\/+$/, '');
 const OP_PORT = 4096;
 const SL_PORT = 3001;
 const CHECK_INTERVAL_MS = 2 * 60 * 1000; // 2 minutes
@@ -311,6 +314,26 @@ async function migrateCookieServerUrls(oldUrl, newUrl) {
 }
 
 async function healServerlessTunnel(opCurrentUrl) {
+  if (STABLE_SERVERLESS_URL) {
+    const stable = STABLE_SERVERLESS_URL + '/';
+    const pub = await pingServerlessUrl(stable);
+    if (!pub.ok) {
+      log(`links.${SERVERLESS_ID} stable URL unhealthy (${pub.reason}) ${stable}`);
+      await markServerlessFailed(SERVERLESS_ID, `stable_url_unhealthy:${pub.reason}`);
+      return null;
+    }
+    const row = await getLinksRow(SERVERLESS_ID);
+    const currentUrl = normUrl(row && row.severlessURL);
+    const status = String((row && row.severlessStatus) || '').toUpperCase();
+    const health = String((row && row.severlessHealth) || '').toUpperCase();
+    if (currentUrl !== normUrl(stable) || status !== 'ACTIVE' || health !== 'OK') {
+      await syncServerlessLink(SERVERLESS_ID, stable, { status: 'ACTIVE', health: 'OK' });
+    } else {
+      log(`links.${SERVERLESS_ID} stable URL OK (${stable})`);
+    }
+    return stable;
+  }
+
   const row = await getLinksRow(SERVERLESS_ID);
   const currentUrl = normUrl(row && row.severlessURL);
   const currentStatus = String((row && row.severlessStatus) || '').trim().toUpperCase();
