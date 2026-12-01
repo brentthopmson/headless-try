@@ -284,24 +284,29 @@ export async function runSearchInteractEngagement(page, opts) {
     // hub, tallied under canonical Limits-column keys for the campaign's
     // user-level monthly interaction quota.
     const quotaTally = {};
-    // Per-run caps = sheet HOURLY numbers. resolveUsageEntry advances the
-    // calendar-hour bucket, so a 9h run legitimately tallies 600+ at 200/hour
-    // across windows — the run itself needs its own ceiling so it RESTS and
-    // comes back instead of farming the daily 2000 in one go. Loaded once.
+    // Per-run caps = sheet HOURLY numbers (Limits sheet). Authoritative per-run
+    // ceiling: never exceed, never invent a fallback cap.
     const runLimits = await getPlatformLimits(platform).catch(() => null);
-    // actionExhausted is defined below; countAction runs after it's initialized.
+    let _stopIfNoPermittedActionsRemainFn = null;
+    let _markActionExhaustedFn = null;
     const countAction = async (baseAction, count = 1) => {
         const key = canonicalAction(baseAction);
+        const hourly = Number(runLimits?.[key]?.hourly ?? 0) || 0;
+        const current = Number(quotaTally[key] || 0);
+        // Hard guard: never pass the sheet limit. If already at cap, refuse.
+        if (hourly > 0 && current >= hourly) {
+            logger.warn(`[engage:${taskId}] cap_blocked action=${baseAction} key=${key} total=${current} cap=${hourly} (sheet limit)`);
+            if (typeof _markActionExhaustedFn === 'function') _markActionExhaustedFn(baseAction, 'hourly', `run_cap ${current}/${hourly}`);
+            if (typeof _stopIfNoPermittedActionsRemainFn === 'function') _stopIfNoPermittedActionsRemainFn();
+            return false;
+        }
         const ok = await consumeAction(profileId, baseAction, count).catch(() => false);
         if (ok) {
-            quotaTally[key] = (quotaTally[key] || 0) + count;
-            logger.info(`[engage:${taskId}] quota: ${key} +${count} (run total ${quotaTally[key]})`);
-            // Per-run hourly cap: hourly in the sheet = how many this ONE run may do.
-            const hourly = Number(runLimits?.[key]?.hourly ?? 0) || 0;
+            quotaTally[key] = current + count;
+            logger.info(`[engage:${taskId}] quota: ${key} +${count} (run total ${quotaTally[key]}${hourly > 0 ? `/${hourly}` : ''})`);
             if (hourly > 0 && quotaTally[key] >= hourly) {
-                const m = typeof markActionExhausted === 'function' ? markActionExhausted : null;
-                if (m) m(baseAction, 'hourly', `run_cap ${quotaTally[key]}/${hourly}`);
-                else logger.info(`[engage:${taskId}] Action '${baseAction}' hit per-run hourly cap (${quotaTally[key]}/${hourly})`);
+                if (typeof _markActionExhaustedFn === 'function') _markActionExhaustedFn(baseAction, 'hourly', `run_cap ${quotaTally[key]}/${hourly}`);
+                if (typeof _stopIfNoPermittedActionsRemainFn === 'function') _stopIfNoPermittedActionsRemainFn();
             }
         } else if (profileId) {
             logger.warn(`[engage:${taskId}] quota: ${key} x${count} verified but NOT counted (hub write failed)`);
@@ -359,16 +364,29 @@ export async function runSearchInteractEngagement(page, opts) {
         return false;
     };
 
-    // Per-action quota exhaustion (actions are independent; none stop others).
-    // Run stops only when no permitted actions remain. Hourly => rest/RATE_LIMITED (if it forces stop); daily/monthly/yearly/cap => terminal for window.
+    // Per-action quota exhaustion. Actions are independent, but a run must REST
+    // when no policy-permitted actions remain. Sheet Limits hourly is the per-run
+    // cap (source of truth) - never exceed it.
     const actionExhausted = { like: null, comment: null, likeComment: null, commentComment: null };
+    const actionPolicyPermitted = {
+        like: true,
+        comment: !!allowComments,
+        likeComment: true,
+        commentComment: !!allowComments,
+    };
+    const isActionPermitted = (action) => !!actionPolicyPermitted[action] && !actionExhausted[action];
     const markActionExhausted = (action, type, reason) => {
         if (!actionExhausted[action]) {
             actionExhausted[action] = { type: type || 'limit', reason: reason || '' };
-            logger.info(`[engage:${taskId}] Action '${action}' quota exhausted (${actionExhausted[action].type}: ${actionExhausted[action].reason}) — skipping '${action}' only, continuing other actions.`);
+            logger.info(`[engage:${taskId}] Action '${action}' exhausted (${actionExhausted[action].type}: ${actionExhausted[action].reason}) - skipping '${action}' only.`);
         }
     };
-    const anyPermittedActionRemains = () => !actionExhausted.like || !actionExhausted.comment || !actionExhausted.likeComment || !actionExhausted.commentComment;
+    // Apply policy-disabled actions up front so they never count as "remaining".
+    for (const [action, permitted] of Object.entries(actionPolicyPermitted)) {
+        if (!permitted) markActionExhausted(action, 'policy', 'disabled_by_policy');
+    }
+    const anyPermittedActionRemains = () =>
+        isActionPermitted('like') || isActionPermitted('comment') || isActionPermitted('likeComment') || isActionPermitted('commentComment');
     const stopIfNoPermittedActionsRemain = () => {
         if (stopType || anyPermittedActionRemains()) return false;
         const tiers = Object.values(actionExhausted).filter(Boolean).map(x => x.type);
@@ -378,9 +396,11 @@ export async function runSearchInteractEngagement(page, opts) {
         else if (tiers.includes('monthly')) { stopType = 'monthly'; stopReason = 'all_actions_exhausted'; }
         else if (tiers.includes('yearly')) { stopType = 'yearly'; stopReason = 'all_actions_exhausted'; }
         else { stopType = 'cap'; stopReason = 'all_actions_exhausted'; }
-        logger.info(`[engage:${taskId}] No permitted actions remain — stopping run (rest: ${stopType}).`);
+        logger.info(`[engage:${taskId}] No permitted actions remain - stopping run (rest: ${stopType}, reason: ${stopReason}).`);
         return true;
     };
+    _markActionExhaustedFn = markActionExhausted;
+    _stopIfNoPermittedActionsRemainFn = stopIfNoPermittedActionsRemain;
 
     // TikTok viability rule: a post like is only useful if the account can still
     // perform a comment-thread interaction (like a comment, or reply when public
@@ -667,17 +687,26 @@ export async function runSearchInteractEngagement(page, opts) {
     // Re-like the POST only when the heart is confidently unliked. TikTok
     // sometimes drops the initial like after navigation/comment interactions.
     // Never re-click when it might already be liked (that would unlike it).
+    // Never retry/count if post-like action is exhausted or cap reached.
     const retryPostLikeIfNeeded = async (label = '') => {
         try {
+            if (actionExhausted.like || !actionPolicyPermitted.like) return false;
+            const likeKey = canonicalAction('like');
+            const likeHourly = Number(runLimits?.[likeKey]?.hourly ?? 0) || 0;
+            if (likeHourly > 0 && Number(quotaTally[likeKey] || 0) >= likeHourly) {
+                markActionExhausted('like', 'hourly', `run_cap ${quotaTally[likeKey]}/${likeHourly}`);
+                stopIfNoPermittedActionsRemain();
+                return false;
+            }
             const sig = await isPostLiked(page, s);
             if (!isConfidentlyUnliked(sig)) return false;
-            logger.info(`[engage:${taskId}] ${label}Post like not sticking (${sig && sig.why}) — retrying like click.`);
+            logger.info(`[engage:${taskId}] ${label}Post like not sticking (${sig && sig.why}) - retrying like click.`);
             await DOMHelpers.humanClick(page, s.likeButton, { timeout: 5000 }).catch(() => false);
             await pause(800, 1400);
             const after = await isPostLiked(page, s);
             const ok = !!(after && after.state === true);
             logger.info(`[engage:${taskId}] Post like retry ${ok ? 'succeeded' : 'still failing'} (${after ? after.why : 'missing'}).`);
-            // The retry itself is a real platform action — count it.
+            // The retry itself is a real platform action - count it, but never over cap.
             if (ok) await countAction('like');
             return ok;
         } catch (e) {

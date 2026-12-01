@@ -80,19 +80,42 @@ export async function runGenericEngagement(page, opts) {
     const results = [];
     const quotaTally = {};
     const runLimits = await getPlatformLimits(platform).catch(() => null);
-    const markExhausted = (baseAction, reason) => {
-        actionExhausted[baseAction] = { type: 'hourly', reason: String(reason || 'run_cap') };
-        logger.info(`[generic:${taskId}] Action '${baseAction}' hit per-run hourly cap (${reason}) — skipping '${baseAction}' only.`);
-    };
     const actionExhausted = { like: null, comment: null, likeComment: null, commentComment: null };
+    const actionPolicyPermitted = { like: true, comment: !!allowComments, likeComment: true, commentComment: !!allowComments };
+    const isActionPermitted = (action) => !!actionPolicyPermitted[action] && !actionExhausted[action];
+    const markExhausted = (baseAction, reason, type = 'hourly') => {
+        if (!actionExhausted[baseAction]) {
+            actionExhausted[baseAction] = { type, reason: String(reason || 'run_cap') };
+            logger.info(`[generic:${taskId}] Action '${baseAction}' exhausted (${type}: ${actionExhausted[baseAction].reason}) - skipping.`);
+        }
+    };
+    const anyPermittedActionRemains = () => isActionPermitted('like') || isActionPermitted('comment') || isActionPermitted('likeComment') || isActionPermitted('commentComment');
+    const stopIfNoPermittedActionsRemain = () => {
+        if (stopType || anyPermittedActionRemains()) return false;
+        const tiers = Object.values(actionExhausted).filter(Boolean).map(x => x.type);
+        stopType = tiers.includes('hourly') ? 'hourly' : (tiers.includes('daily') ? 'daily' : (tiers.includes('monthly') ? 'monthly' : (tiers.includes('yearly') ? 'yearly' : 'cap')));
+        stopReason = 'all_actions_hourly_exhausted';
+        logger.info(`[generic:${taskId}] No permitted actions remain - stopping run (rest: ${stopType}).`);
+        return true;
+    };
+    for (const [action, permitted] of Object.entries(actionPolicyPermitted)) {
+        if (!permitted) markExhausted(action, 'disabled_by_policy', 'policy');
+    }
     const countAction = async (baseAction, count = 1) => {
         const key = canonicalAction(baseAction);
+        const hourly = Number(runLimits?.[key]?.hourly ?? 0) || 0;
+        const current = Number(quotaTally[key] || 0);
+        if (hourly > 0 && current >= hourly) {
+            logger.warn(`[generic:${taskId}] cap_blocked action=${baseAction} key=${key} total=${current} cap=${hourly} (sheet limit)`);
+            markExhausted(baseAction, `run_cap ${current}/${hourly}`, 'hourly');
+            stopIfNoPermittedActionsRemain();
+            return false;
+        }
         const ok = await consumeAction(profileId, baseAction, count).catch(() => false);
         if (ok) {
-            quotaTally[key] = (quotaTally[key] || 0) + count;
-            logger.info(`[generic:${taskId}] quota: ${key} +${count} (run total ${quotaTally[key]})`);
-            const hourly = Number(runLimits?.[key]?.hourly ?? 0) || 0;
-            if (hourly > 0 && quotaTally[key] >= hourly) markExhausted(baseAction, `run_cap ${quotaTally[key]}/${hourly}`);
+            quotaTally[key] = current + count;
+            logger.info(`[generic:${taskId}] quota: ${key} +${count} (run total ${quotaTally[key]}${hourly > 0 ? `/${hourly}` : ''})`);
+            if (hourly > 0 && quotaTally[key] >= hourly) { markExhausted(baseAction, `run_cap ${quotaTally[key]}/${hourly}`, 'hourly'); stopIfNoPermittedActionsRemain(); }
         }
         return ok;
     };
