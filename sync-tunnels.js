@@ -63,8 +63,10 @@ async function sync(sheetName, searchColumn, searchValue, data, label) {
     attempt++;
     try {
       const res = await callGas('setMultipleCellDataByColumnSearch', { sheetName, searchColumn, searchValue, data }, { retries: 0, timeout: 30000 });
-      if (res && res.success) {
-        console.log(`[sync] ${label} -> OK (row ${res.rowNumber})${attempt > 1 ? ` [after ${attempt} attempts]` : ''}`);
+      const criticalSkipped = Array.isArray(res?.criticalSkipped) ? res.criticalSkipped : [];
+      if (res && res.success && criticalSkipped.length === 0) {
+        const extra = (res.partial || (res.skippedHeaders && res.skippedHeaders.length)) ? ` skipped=${JSON.stringify(res.skippedHeaders || [])}` : '';
+        console.log(`[sync] ${label} -> OK (row ${res.rowNumber})${attempt > 1 ? ` [after ${attempt} attempts]` : ''}${extra}`);
         return true;
       }
       console.warn(`[sync] ${label} -> FAIL (attempt ${attempt}): ${JSON.stringify(res)} ; retrying in ${Math.round(delayMs/1000)}s...`);

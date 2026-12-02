@@ -9,6 +9,7 @@ import axios from 'axios';
 import logger from '../../../../utils/logger.js';
 import { getSettingsSheet } from '../../../../utils/settingsCache.js';
 import { DOMHelpers } from '../../_shared/routeHelper.js';
+import { normalizePostDate, buildPostDatePromptLine } from '../../_shared/postDateContext.js';
 
 // ==================== Gemini Audio Transcription ====================
 
@@ -498,6 +499,86 @@ export async function dismissCookieBanner(page, logPrefix = '[cookie]') {
     }
 }
 
+// Dismiss safe TikTok promo/interruption dialogs (coins/recharge, app promos, etc.).
+// Clicks "Not now"/"Skip"/"Maybe later"/"Close" only when the dialog looks safe.
+export async function dismissTikTokPromoDialogs(page, logPrefix = '[tiktok]') {
+    try {
+        const findDismiss = () => page.evaluate(() => {
+            const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+            const isVisible = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width < 1 || r.height < 1) return false;
+                const cs = getComputedStyle(el);
+                return cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0';
+            };
+            const deny = /delete|remove|discard|sign out|log out|logout|payment method|pay now|purchase|confirm order|submit order|password|verify|2fa|captcha|report|block user/i;
+            const promoSignal = /recharge|coins?|save .*app|lower price|tiktok\.com|open in app|get the app|download the app|turn on notifications|enable notifications|push notifications|not now|maybe later|skip for now/i;
+            const dismissLabel = /^(not now|maybe later|skip|skip for now|close|dismiss|continue browsing|no thanks)$/i;
+
+            const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], section[class*="Modal"], div[class*="ModalContent"]'))
+                .filter(isVisible);
+            const extra = Array.from(document.querySelectorAll('div[class*="DivContent"], div[class*="ButtonsContainer"]'))
+                .map(el => el.closest('section,div[role="dialog"],div[aria-modal="true"]'))
+                .filter(Boolean).filter(isVisible);
+            const all = [...new Set([...dialogs, ...extra])];
+
+            for (const dialog of all) {
+                const text = clean(dialog.innerText || dialog.textContent || '');
+                if (!text || text.length > 1200) continue;
+                if (deny.test(text)) continue;
+                const hasPromoSignal = promoSignal.test(text);
+                const buttons = Array.from(dialog.querySelectorAll('button, [role="button"], a')).filter(isVisible);
+                let target = buttons.find(b => dismissLabel.test(clean(b.textContent)));
+                if (!target && hasPromoSignal) {
+                    target = buttons.find(b => /close|dismiss/i.test(clean(b.getAttribute('aria-label') || b.textContent)));
+                }
+                if (!target) continue;
+                if (!hasPromoSignal && !dismissLabel.test(clean(target.textContent))) continue;
+                const label = clean(target.textContent) || clean(target.getAttribute('aria-label'));
+                const r = target.getBoundingClientRect();
+                return { x: r.x + r.width / 2, y: r.y + r.height / 2, label: label || 'dismiss' };
+            }
+            return null;
+        }).catch(() => null);
+
+        if (!(await findDismiss())) return false;
+        for (let pass = 0; pass < 2; pass++) {
+            const rect = await findDismiss();
+            if (!rect) return true;
+            const clicked = await DOMHelpers.humanClickAt(page, rect.x, rect.y, { hoverMs: [120, 300] }).catch(() => false);
+            logger.info(`${logPrefix} Promo/dialog present - clicked "${rect.label}" (${clicked ? 'ok' : 'click-failed'}).`);
+            const deadline = Date.now() + 3000;
+            while (Date.now() < deadline) {
+                if (!(await findDismiss())) return true;
+                await new Promise(r => setTimeout(r, 200));
+            }
+            await page.evaluate(() => {
+                const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+                const isVisible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width >= 1 && r.height >= 1; };
+                const deny = /delete|remove|discard|sign out|log out|logout|payment method|pay now|purchase|confirm order|submit order|password|verify|2fa|captcha|report|block user/i;
+                const promoSignal = /recharge|coins?|save .*app|lower price|tiktok\.com|open in app|get the app|download the app|turn on notifications|enable notifications|push notifications|not now|maybe later|skip for now/i;
+                const dismissLabel = /^(not now|maybe later|skip|skip for now|close|dismiss|continue browsing|no thanks)$/i;
+                const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], section[class*="Modal"], div[class*="ModalContent"]')).filter(isVisible);
+                for (const dialog of dialogs) {
+                    const text = clean(dialog.innerText || dialog.textContent || '');
+                    if (!text || deny.test(text)) continue;
+                    const hasPromoSignal = promoSignal.test(text);
+                    const buttons = Array.from(dialog.querySelectorAll('button, [role="button"], a')).filter(isVisible);
+                    let target = buttons.find(b => dismissLabel.test(clean(b.textContent)));
+                    if (!target && hasPromoSignal) target = buttons.find(b => /close|dismiss/i.test(clean(b.getAttribute('aria-label') || b.textContent)));
+                    if (target && (hasPromoSignal || dismissLabel.test(clean(target.textContent)))) { target.click(); return; }
+                }
+            }).catch(() => {});
+            await new Promise(r => setTimeout(r, 300));
+        }
+        return !(await findDismiss());
+    } catch (e) {
+        logger.warn(`${logPrefix} dismissTikTokPromoDialogs failed: ${e.message}`);
+        return false;
+    }
+}
+
 // Navigate to url and wait for a settled page: goto (with one retry on
 // failure) → short hydration pause → poll for a definitive signal
 // (results / post / login modal / captcha) up to ~20s.
@@ -621,6 +702,7 @@ export async function navigateAndWait(page, url, s, opts = {}) {
     // Cookie banner (if any) overlays the composer/submit — clear it first so
     // it can't swallow the post later.
     await dismissCookieBanner(page, logPrefix);
+    await dismissTikTokPromoDialogs(page, logPrefix);
 
     // Poll for a definitive settled signal.
     const deadline = Date.now() + settleTimeoutMs;
@@ -711,6 +793,7 @@ export async function ensureCommentsVisible(page, logPrefix = '[tiktokComments]'
 
         // Clear any cookie banner first — it overlays the composer/submit.
         await dismissCookieBanner(page, logPrefix);
+    await dismissTikTokPromoDialogs(page, logPrefix);
         const COMPOSER = "div[data-e2e='comment-text'][contenteditable='true'], div[data-key-interaction='comment_input']";
         // Live DOM (Oct 2026): DivCommentObjectWrapper is the item wrapper
         // (inner DivCommentItemWrapper is NESTED inside it). Match ONLY
@@ -1039,4 +1122,83 @@ export async function isPostLiked(page, s, logPrefix = '') {
 // heart that is actually liked would UNLIKE it (observed like/unlike flap).
 export function isConfidentlyUnliked(sig) {
     return !!sig && sig.state === false && (sig.why === 'aria-pressed=false' || sig.why === 'white-fill');
+}
+
+// Extract the post creation date from an opened TikTok post page/overlay.
+// Returns { raw, isoDate, ageText, isRecent, confidence, promptLine }.
+export async function extractTikTokPostDate(page, logPrefix = '[tiktok]') {
+    try {
+        const raw = await page.evaluate(() => {
+            const clean = (v) => String(v || '').replace(/\u00b7/g, ' ').replace(/\s+/g, ' ').trim();
+            const isVisible = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const style = window.getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+            };
+            const dateLike = (t) => {
+                const s = clean(t).replace(/^�\s*/, '').trim();
+                if (!s || s.length > 40) return '';
+                if (/^(just now|yesterday)$/i.test(s)) return s;
+                if (/^\d+\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mon|month|months|y|yr|yrs|year|years)(\s*ago)?$/i.test(s)) return s;
+                if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(s)) return s;
+                if (/^\d{1,2}-\d{1,2}(-\d{2,4})?$/.test(s)) return s;
+                if (/^\d{1,2}\/\d{1,2}(\/\d{2,4})?$/.test(s)) return s;
+                return '';
+            };
+
+            const candidates = [];
+            const push = (el, score) => {
+                if (!el || !isVisible(el)) return;
+                const txt = dateLike(el.textContent);
+                if (txt) candidates.push({ txt, score });
+            };
+
+            // Primary: creator/info container near author link (TikTok browse/photo/video layouts).
+            const authorLinks = Array.from(document.querySelectorAll('a[href*="/@"]')).filter(isVisible).slice(0, 8);
+            for (const a of authorLinks) {
+                const containers = [a.parentElement, a.parentElement?.parentElement, a.closest('div[class*="CreatorInfo"], div[class*="author"], div[class*="Author"], header, div[data-e2e*="author"]')].filter(Boolean);
+                for (const c of containers) {
+                    const spans = Array.from(c.querySelectorAll('span, time, p')).filter(isVisible);
+                    for (const s of spans) push(s, 100);
+                    const text = clean(c.textContent);
+                    const m = text.match(/�\s*((?:\d{4}-\d{1,2}-\d{1,2})|(?:\d{1,2}-\d{1,2}(?:-\d{2,4})?)|(?:\d+\s*(?:s|m|h|d|w|mo|y)(?:\s*ago)?)|(?:just now|yesterday))/i);
+                    if (m && m[1]) candidates.push({ txt: clean(m[1]), score: 110 });
+                }
+            }
+
+            // Secondary: common TikTok metadata/time nodes.
+            const selectors = [
+                'span[data-e2e="browser-nickname"] + span',
+                'span[class*="SpanOtherInfos"]',
+                'span[class*="DivCreatorInfoContainer"] span',
+                '[data-e2e="video-create-time"]',
+                '[data-e2e="browse-video-desc"] time',
+                'time',
+            ];
+            for (const sel of selectors) {
+                for (const el of Array.from(document.querySelectorAll(sel)).slice(0, 20)) push(el, 70);
+            }
+
+            // Fallback: small visible text nodes in top post area containing middot/date.
+            const topNodes = Array.from(document.querySelectorAll('main span, main time, [role="dialog"] span, [role="dialog"] time')).slice(0, 120);
+            for (const el of topNodes) {
+                const txt = clean(el.textContent);
+                if (!/�|\d{1,2}-\d{1,2}|ago|yesterday|just now/i.test(txt)) continue;
+                push(el, 40);
+            }
+
+            candidates.sort((a, b) => b.score - a.score || a.txt.length - b.txt.length);
+            return candidates[0]?.txt || '';
+        }).catch(() => '');
+
+        const normalized = normalizePostDate(raw);
+        const promptLine = buildPostDatePromptLine(raw);
+        if (raw) logger.info(`${logPrefix} postDate raw="${raw}" normalized="${normalized.isoDate || 'unknown'}" age="${normalized.ageText}" confidence=${normalized.confidence}`);
+        else logger.info(`${logPrefix} postDate not found - using unknown`);
+        return { ...normalized, promptLine };
+    } catch (e) {
+        logger.warn(`${logPrefix} extractTikTokPostDate failed: ${e.message}`);
+        return { raw: '', isoDate: '', ageText: 'unknown', isRecent: null, confidence: 'none', promptLine: buildPostDatePromptLine('') };
+    }
 }

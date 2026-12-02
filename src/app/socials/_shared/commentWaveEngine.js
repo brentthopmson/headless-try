@@ -15,6 +15,8 @@ import { screenTargets, isTargetApproved } from "./commentTargeting.js";
 import limitsCore from "./limitsCore.js";
 import { ensureCommentsVisibleGeneric, extractCommentsGeneric, postCommentGeneric } from "../search-interact/platformHelper/GenericHelpers.js";
 import { MultiProviderAI } from "../search-interact/platforms.js";
+import { buildPostDatePromptLine } from "./postDateContext.js";
+import { buildCommentRoleGrounding, buildTimeGrounding } from "./commentGrounding.js";
 
 const { canonicalAction } = limitsCore;
 
@@ -22,25 +24,30 @@ function stripMentions(text) {
     return String(text || '').replace(/@[A-Za-z0-9._-]+/g, ' ').replace(/@+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 function sanitizeTypedText(text, maxChars = 0, keepMentions = true) {
-    let s = normalizeTypedDashes(text).replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+    let s = normalizeTypedDashes(String(text ?? '')).replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
     s = s.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/[\x00-\x1F\x7F]/g, ' ');
     s = s.replace(/<\/?\s*[A-Za-z][^>]*?>/g, ' ');
     if (/^<!doctype|^<html/i.test(s.trimStart().slice(0, 40))) return '';
     const f = s.trim().match(/^```(?:json|text|markdown)?\s*\n([\s\S]*?)\n\s*```\s*$/i);
     if (f) s = f[1];
-    s = s.replace(/^["']|["']$/g, '').trim().replace(/\n{2,}/g, ' ').trim();
-    if (maxChars && s.length > maxChars) {
-        const cut = s.slice(0, maxChars);
-        const sp = cut.lastIndexOf(' ');
-        s = (sp > maxChars * 0.7 ? cut.slice(0, sp) : cut).trim();
-    }
-    // Never post a mid-sentence fragment.
-    if (s && /[A-Za-zÀ-ÿ0-9,;:\-–—]$/.test(s)) {
-        const closed = s.replace(/[,;:\-–—\s]+$/, '');
-        s = closed ? closed + '.' : '';
-    }
-    // Keep @mentions by default so replies address the commenter by name.
-    return keepMentions ? s.trim() : stripMentions(s).trim();
+    s = s.replace(/```[\s\S]*?```/g, ' ').replace(/```/g, ' ');
+    s = s.replace(/^\s*(?:here(?:'s| is)\s+(?:my|a|the)\s+(?:public\s+)?(?:reply|comment|response)[^:\n]*[:\-\u2014]\s*)/i, '');
+    s = s.replace(/^\s*(?:reply|comment|response|answer|output)\s*[:\-\u2014]\s*/i, '');
+    s = s.replace(/^\s*(?:sure[,!. ]+|of course[,!. ]+|absolutely[,!. ]+|certainly[,!. ]+)/i, '');
+    s = s.replace(/^\s*as an ai(?: language model)?[^.!\n]*[.!\n]\s*/i, '');
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1');
+    s = s.replace(/^#{1,6}\s+/gm, '').replace(/^\s*[-*+]\s+/gm, '').replace(/^\s*\d+[.)]\s+/gm, '').replace(/^>\s?/gm, '');
+    s = s.replace(/[*_~`]+/g, '').replace(/\|/g, ' ').replace(/^\s*[-=]{3,}\s*$/gm, ' ');
+    s = s.replace(/^["'\u201C\u201D\u2018\u2019]+|["'\u201C\u201D\u2018\u2019]+$/g, '').trim();
+    s = s.replace(/\r\n?/g, '\n').replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!keepMentions) s = stripMentions(s);
+    s = s.replace(/\s+/g, ' ').trim();
+    const hardMax = maxChars && maxChars > 0 ? maxChars : 280;
+    if (s.length > hardMax) { const c = s.slice(0, hardMax); const sp = c.lastIndexOf(' '); s = (sp > hardMax * 0.6 ? c.slice(0, sp) : c).trim(); }
+    if (s && /[A-Za-z0-9,;:\-]$/.test(s)) s = s.replace(/[,;:\-\s]+$/, '') + '.';
+    if (!s || /as an ai/i.test(s)) return '';
+    if (s.replace(/[^A-Za-z0-9]/g, '').length < 2) return '';
+    return s;
 }
 // STRUCTURAL placement only — identity, tone and wording belong to the campaign.
 function placementReply(commenter, author) {
@@ -73,6 +80,8 @@ export async function runCommentWaves(page, opts = {}) {
         socialStrategyPrompt = '',
         analysisText = '',
         aiOverride = null,
+        postDateLine = '',
+        commentContext = '',
         onCaptchaCheck = null,
         log = logger,
     } = opts;
@@ -88,6 +97,7 @@ export async function runCommentWaves(page, opts = {}) {
     const s = cfg.selectors || {};
     const prefix = `[waves:${taskId}]`;
     const quota = {};
+    const safePostDateLine = postDateLine || buildPostDatePromptLine('');
     let replies = 0;
     let commentLikes = 0;
     let captchaFailed = false;
@@ -238,7 +248,7 @@ export async function runCommentWaves(page, opts = {}) {
             const commenter = String(c.username || '').replace(/^@+/, '').slice(0, 40);
             const displayName = String(c.displayName || c.name || '').replace(/^@+/, '').trim().slice(0, 40) || commenter;
             const voiceBlock = campaignVoiceBlock(socialStrategyPrompt, placementReply(commenter, author || 'author'));
-            const prompt = `${voiceBlock}\n\n${structuralTaskLine(socialStrategyPrompt, cfg.aiPrompts?.replyToComment || cfg.aiPrompts?.generateReply)}\n\nREPLY CONTEXT (observed data):\nPost owner: @${author || 'author'}\nComment author: @${commenter || 'unknown'} (display name: ${displayName || 'unknown'})\nMedia analysis: ${String(analysisText || '').slice(0, 800) || '(none observed)'}\nTheir comment: "${String(c.text).slice(0, 300)}"\nBefore writing, determine who wrote this comment and who it is addressing.`;
+            const prompt = `${voiceBlock}\n\n${structuralTaskLine(socialStrategyPrompt, cfg.aiPrompts?.replyToComment || cfg.aiPrompts?.generateReply)}\n\n${buildCommentRoleGrounding({ kind: 'reply', postOwner: author || 'author', commenter, commentText: String(c.text || '').slice(0, 240) })}\n${buildTimeGrounding(safePostDateLine)}\n\nREPLY CONTEXT (observed data):\nPost owner: @${author || 'author'}\nComment author: @${commenter || 'unknown'} (display name: ${displayName || 'unknown'})\n${safePostDateLine}\nMedia analysis: ${String(analysisText || '').slice(0, 800) || '(none observed)'}\nExisting comments context:\n${String(commentContext || '').slice(0, 3000) || '(none observed)'}\nTheir comment: "${String(c.text).slice(0, 300)}"\nBefore writing, determine who wrote this comment and who it is addressing. Do not answer as if the comment was directed at you unless it explicitly addresses you.`;
             const raw = ai ? await ai.generate(prompt, { maxTokens: 300, timeoutMs: 25000, maxTransientAttempts: 1 }).catch(() => '') : '';
             replyText = sanitizeTypedText(raw);
         } catch (e) {

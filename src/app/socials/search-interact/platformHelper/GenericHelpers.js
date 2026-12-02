@@ -100,6 +100,69 @@ export async function extractCommentsGeneric(page, platformConfig) {
     }
 }
 
+// Best-effort post date extraction for any platform. Returns raw date text or ''.
+export async function extractPostDateGeneric(page) {
+    return safe(() => page.evaluate(() => {
+        const clean = (v) => String(v || '').replace(/\u00b7/g, ' ').replace(/\s+/g, ' ').trim();
+        const isVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            const style = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+        };
+        const dateLike = (t) => {
+            const s = clean(t).replace(/^·\s*/, '').trim();
+            if (!s || s.length > 60) return '';
+            if (/^(just now|yesterday|today)$/i.test(s)) return s;
+            if (/^\d+\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mon|month|months|y|yr|yrs|year|years)(\s*ago)?$/i.test(s)) return s;
+            if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(s)) return s;
+            if (/^\d{1,2}[\/\-]\d{1,2}([\/\-]\d{2,4})?$/.test(s)) return s;
+            if (/^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(,\s*\d{4})?$/i.test(s)) return s;
+            if (/^\d{1,2}\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?(,?\s*\d{4})?$/i.test(s)) return s;
+            return '';
+        };
+
+        const candidates = [];
+        const push = (txt, score) => { const v = dateLike(txt); if (v) candidates.push({ v, score }); };
+
+        // Strong: <time datetime> or visible <time>
+        for (const t of Array.from(document.querySelectorAll('time')).slice(0, 20)) {
+            if (!isVisible(t)) continue;
+            const dt = clean(t.getAttribute('datetime') || '');
+            if (dt) candidates.push({ v: dt, score: 120 });
+            push(t.textContent, 110);
+        }
+
+        // Common meta attributes
+        for (const sel of ['meta[property="article:published_time"]','meta[name="date"]','meta[name="publish-date"]','meta[itemprop="datePublished"]']) {
+            const el = document.querySelector(sel);
+            const c = clean(el?.getAttribute('content') || '');
+            if (c) candidates.push({ v: c, score: 115 });
+        }
+
+        // Aria-label/title hints
+        for (const el of Array.from(document.querySelectorAll('[aria-label],[title]')).slice(0, 120)) {
+            if (!isVisible(el)) continue;
+            const label = clean(el.getAttribute('aria-label') || el.getAttribute('title') || '');
+            const m = label.match(/(\d+\s*(?:s|sec|m|min|h|hr|d|day|w|wk|mo|month|y|yr|year)s?\s*ago|just now|yesterday|\d{4}-\d{1,2}-\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:,\s*\d{4})?)/i);
+            if (m) push(m[1], 80);
+        }
+
+        // Visible small text nodes near top/content
+        const nodes = Array.from(document.querySelectorAll('header span, header a, main span, main a, article span, article a, [role="dialog"] span, [role="dialog"] a')).slice(0, 250);
+        for (const el of nodes) {
+            if (!isVisible(el)) continue;
+            const txt = clean(el.textContent);
+            if (txt.length > 60) continue;
+            if (!/ago|just now|yesterday|today|\d{1,2}[\/\-]\d{1,2}|\d{4}-\d{1,2}-\d{1,2}|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec/i.test(txt)) continue;
+            push(txt, 50);
+        }
+
+        candidates.sort((a, b) => b.score - a.score || a.v.length - b.v.length);
+        return candidates[0]?.v || '';
+    }), '');
+}
+
 export async function postCommentGeneric(page, { commentBox, commentSubmit, text }) {
     const value = String(text || '').trim();
     if (!value) return { posted: false, reason: 'empty-text' };

@@ -142,11 +142,17 @@ Respond with ONLY: yes or no`
                             const authorEl = article.querySelector("a[data-testid='User-Name']");
                             
                             if (textEl && linkEl) {
+                            const dateLike = (t) => { const v = String(t||'').replace(/\u00b7/g,' ').replace(/\s+/g,' ').trim(); if(!v||v.length>60) return ''; if(/^(just now|yesterday|today)$/i.test(v)) return v; if(/^\d+\s*(s|sec|m|min|h|hr|d|day|w|wk|mo|month|y|yr|year)s?(\s*ago)?$/i.test(v)) return v; if(/^\d{4}-\d{1,2}-\d{1,2}$/.test(v)) return v; if(/^\d{1,2}[\/\-]\d{1,2}([\/\-]\d{2,4})?$/.test(v)) return v; if(/^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)/i.test(v) && /\d{1,2}/.test(v)) return v; return ''; };
+                            let dateText = '';
+                            const timeEl = article.querySelector('time') || article.querySelector('[datetime]');
+                            if (timeEl) dateText = dateLike(timeEl.getAttribute('datetime') || timeEl.textContent) || dateLike(timeEl.textContent);
+                            if (!dateText) { for (const d of article.querySelectorAll('time, span, a')) { const v = dateLike(d.textContent); if (v) { dateText = v; break; } } }
                                 posts.push({
                                     index: idx,
                                     text: textEl.textContent.trim(),
                                     author: authorEl?.textContent?.trim() || 'unknown',
                                     url: linkEl.href,
+                                    dateText,
                                     liked: article.querySelector("button[aria-label*='Unlike']") !== null
                                 });
                             }
@@ -397,12 +403,28 @@ Before writing, determine who wrote this comment and who it is addressing.`
                             const linkEl = item.querySelector("a[href*='/photo/'], a[href*='/video/']");
                             const viewsEl = item.querySelector("[data-e2e='video-views']");
 
+                            const dateLike = (t) => {
+                                const s = String(t || '').replace(/\u00b7/g, ' ').replace(/\s+/g, ' ').trim();
+                                if (!s || s.length > 40) return '';
+                                if (/^(just now|yesterday)$/i.test(s)) return s;
+                                if (/^\d+\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mon|month|months|y|yr|yrs|year|years)(\s*ago)?$/i.test(s)) return s;
+                                if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(s)) return s;
+                                if (/^\d{1,2}-\d{1,2}(-\d{2,4})?$/.test(s)) return s;
+                                return '';
+                            };
+                            let dateText = '';
+                            const dateCandidates = item.querySelectorAll('span, time, p');
+                            for (const d of dateCandidates) {
+                                const v = dateLike(d.textContent);
+                                if (v) { dateText = v; break; }
+                            }
                             videos.push({
                                 index: idx,
                                 caption: captionEl ? captionEl.textContent.trim() : '',
                                 author: authorEl ? authorEl.textContent.trim() : '',
                                 url: linkEl ? linkEl.href : '',
                                 views: viewsEl ? viewsEl.textContent.trim() : '',
+                                dateText,
                                 liked: item.querySelector("[aria-pressed='true'], [data-e2e='like-icon'][class*='active']") !== null
                             });
                         } catch (e) {
@@ -536,7 +558,12 @@ Before writing, determine who wrote this comment and who it is addressing.`
                             const linkEl = p.querySelector("a[href*='/posts/'], a[href*='/permalink/'], a[href*='/story.php'], a[href*='groups/']");
                             const authorEl = p.querySelector("a[data-testid*='user'], a[href*='/profile.php'], span[dir='auto']");
                             const text = textEl ? textEl.textContent.trim().slice(0, 300) : '';
-                            if (text || linkEl) items.push({ index: idx, text, caption: text, title: text, author: authorEl ? authorEl.textContent.trim() : 'unknown', url: linkEl ? linkEl.href : '' });
+                            const dateLike = (t) => { const v = String(t||'').replace(/\u00b7/g,' ').replace(/\s+/g,' ').trim(); if(!v||v.length>60) return ''; if(/^(just now|yesterday|today)$/i.test(v)) return v; if(/^\d+\s*(s|sec|m|min|h|hr|d|day|w|wk|mo|month|y|yr|year)s?(\s*ago)?$/i.test(v)) return v; if(/^\d{4}-\d{1,2}-\d{1,2}$/.test(v)) return v; if(/^\d{1,2}[\/\-]\d{1,2}([\/\-]\d{2,4})?$/.test(v)) return v; if(/^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)/i.test(v) && /\d{1,2}/.test(v)) return v; return ''; };
+                            let dateText = '';
+                            const timeEl = p.querySelector('time, abbr[data-utime], [data-testid*="story-subtitle"] a, span[id*="jsc"] a');
+                            if (timeEl) dateText = dateLike(timeEl.getAttribute('datetime') || timeEl.getAttribute('title') || timeEl.textContent) || dateLike(timeEl.textContent);
+                            if (!dateText) { for (const d of p.querySelectorAll('a, span, abbr')) { const v = dateLike(d.getAttribute('title') || d.textContent); if (v) { dateText = v; break; } } }
+                            if (text || linkEl) items.push({ index: idx, text, caption: text, title: text, author: authorEl ? authorEl.textContent.trim() : 'unknown', url: linkEl ? linkEl.href : '', dateText });
                         } catch(e) {}
                     });
                     return items;
@@ -639,7 +666,11 @@ Before writing, determine who wrote this comment and who it is addressing.`
                             const capEl = a.querySelector("div[class*='caption']");
                             const linkEl = a.querySelector("a[href*='/p/'], a[href*='/reel/']");
                             const cap = capEl ? capEl.textContent.trim().slice(0, 200) : '';
-                            if (cap || linkEl) items.push({ index: idx, caption: cap, title: cap, text: cap, author: 'unknown', url: linkEl ? linkEl.href : '' });
+                            const dateLike = (t) => { const v = String(t||'').replace(/\u00b7/g,' ').replace(/\s+/g,' ').trim(); if(!v||v.length>60) return ''; if(/^(just now|yesterday|today)$/i.test(v)) return v; if(/^\d+\s*(s|sec|m|min|h|hr|d|day|w|wk|mo|month|y|yr|year)s?(\s*ago)?$/i.test(v)) return v; if(/^\d{4}-\d{1,2}-\d{1,2}$/.test(v)) return v; if(/^\d{1,2}[\/\-]\d{1,2}([\/\-]\d{2,4})?$/.test(v)) return v; if(/^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)/i.test(v) && /\d{1,2}/.test(v)) return v; return ''; };
+                            let dateText = '';
+                            const timeEl = a.querySelector('time');
+                            if (timeEl) dateText = dateLike(timeEl.getAttribute('datetime') || timeEl.textContent) || dateLike(timeEl.textContent);
+                            if (cap || linkEl) items.push({ index: idx, caption: cap, title: cap, text: cap, author: 'unknown', url: linkEl ? linkEl.href : '', dateText });
                         } catch(e) {}
                     });
                     return items;
@@ -736,7 +767,10 @@ Before writing, determine who wrote this comment and who it is addressing.`
                         try {
                             const titleEl = p.querySelector("a[class*='qu-title']");
                             const title = titleEl ? titleEl.textContent.trim().slice(0, 200) : '';
-                            if (title) items.push({ index: idx, title, caption: title, text: title, author: 'unknown', url: titleEl.href || '' });
+                            const dateLike = (t) => { const v = String(t||'').replace(/\u00b7/g,' ').replace(/\s+/g,' ').trim(); if(!v||v.length>60) return ''; if(/^(just now|yesterday|today)$/i.test(v)) return v; if(/^\d+\s*(s|sec|m|min|h|hr|d|day|w|wk|mo|month|y|yr|year)s?(\s*ago)?$/i.test(v)) return v; if(/^\d{4}-\d{1,2}-\d{1,2}$/.test(v)) return v; if(/^\d{1,2}[\/\-]\d{1,2}([\/\-]\d{2,4})?$/.test(v)) return v; if(/^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)/i.test(v) && /\d{1,2}/.test(v)) return v; return ''; };
+                            let dateText = '';
+                            for (const d of p.querySelectorAll('span, a, div')) { const v = dateLike(d.textContent); if (v) { dateText = v; break; } }
+                            if (title) items.push({ index: idx, title, caption: title, text: title, author: 'unknown', url: titleEl.href || '', dateText });
                         } catch(e) {}
                     });
                     return items;
@@ -876,11 +910,15 @@ Respond with ONLY: yes or no`
                             const linkEl = el.querySelector("a#video-title");
                             const authorEl = el.querySelector("ytd-channel-name a");
                             if (linkEl) {
+                                const dateLike = (t) => { const v = String(t||'').replace(/\u00b7/g,' ').replace(/\s+/g,' ').trim(); if(!v||v.length>60) return ''; if(/^(just now|yesterday|today)$/i.test(v)) return v; if(/^\d+\s*(s|sec|m|min|h|hr|d|day|w|wk|mo|month|y|yr|year)s?(\s*ago)?$/i.test(v)) return v; if(/^\d{4}-\d{1,2}-\d{1,2}$/.test(v)) return v; if(/^\d{1,2}[\/\-]\d{1,2}([\/\-]\d{2,4})?$/.test(v)) return v; if(/^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)/i.test(v) && /\d{1,2}/.test(v)) return v; return ''; };
+                                let dateText = '';
+                                for (const d of el.querySelectorAll('span.inline-metadata-item, #metadata-line span, span.ytd-video-meta-block, span')) { const v = dateLike(d.textContent); if (v) { dateText = v; break; } }
                                 videos.push({
                                     index: idx,
                                     title: (linkEl.getAttribute('title') || linkEl.textContent || '').trim().slice(0, 300),
                                     author: authorEl ? authorEl.textContent.trim() : 'unknown',
                                     url: linkEl.href,
+                                    dateText,
                                     liked: el.querySelector("button[aria-label^='remove this video from Liked']") !== null
                                 });
                             }
@@ -1016,7 +1054,11 @@ Comment (ONLY the comment text, nothing else):`,
                             const authorEl = el.querySelector("a[href*='/user/']");
                             const url = linkEl ? linkEl.href : (el.querySelector("a[href*='/comments/']")?.href || '');
                             const title = titleEl ? titleEl.textContent.trim().slice(0, 300) : '';
-                            if (url) out.push({ index: idx, title, caption: title, text: title, author: authorEl ? authorEl.textContent.trim() : 'unknown', url });
+                            const dateLike = (t) => { const v = String(t||'').replace(/\u00b7/g,' ').replace(/\s+/g,' ').trim(); if(!v||v.length>60) return ''; if(/^(just now|yesterday|today)$/i.test(v)) return v; if(/^\d+\s*(s|sec|m|min|h|hr|d|day|w|wk|mo|month|y|yr|year)s?(\s*ago)?$/i.test(v)) return v; if(/^\d{4}-\d{1,2}-\d{1,2}$/.test(v)) return v; if(/^\d{1,2}[\/\-]\d{1,2}([\/\-]\d{2,4})?$/.test(v)) return v; if(/^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)/i.test(v) && /\d{1,2}/.test(v)) return v; return ''; };
+                            let dateText = '';
+                            const timeEl = el.querySelector('time, faceplate-timeago');
+                            if (timeEl) dateText = dateLike(timeEl.getAttribute('datetime') || timeEl.textContent) || dateLike(timeEl.textContent);
+                            if (url) out.push({ index: idx, title, caption: title, text: title, author: authorEl ? authorEl.textContent.trim() : 'unknown', url, dateText });
                         } catch(e) {}
                     });
                     return out;
@@ -1140,7 +1182,12 @@ Reply (ONLY the reply text, nothing else):`,
                             const linkEl = el.querySelector("a[href*='/@'], a[href*='/post/']");
                             const textEl = el.querySelector("div[data-testid='post-text'], span");
                             const text = textEl ? textEl.textContent.trim().slice(0, 300) : '';
-                            if (text) out.push({ index: idx, text, caption: text, title: text, author: linkEl ? linkEl.textContent.trim() : 'unknown', url: linkEl ? linkEl.href : '' });
+                            const dateLike = (t) => { const v = String(t||'').replace(/\u00b7/g,' ').replace(/\s+/g,' ').trim(); if(!v||v.length>60) return ''; if(/^(just now|yesterday|today)$/i.test(v)) return v; if(/^\d+\s*(s|sec|m|min|h|hr|d|day|w|wk|mo|month|y|yr|year)s?(\s*ago)?$/i.test(v)) return v; if(/^\d{4}-\d{1,2}-\d{1,2}$/.test(v)) return v; if(/^\d{1,2}[\/\-]\d{1,2}([\/\-]\d{2,4})?$/.test(v)) return v; if(/^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)/i.test(v) && /\d{1,2}/.test(v)) return v; return ''; };
+                            let dateText = '';
+                            const timeEl = el.querySelector('time');
+                            if (timeEl) dateText = dateLike(timeEl.getAttribute('datetime') || timeEl.textContent) || dateLike(timeEl.textContent);
+                            if (!dateText) { for (const d of el.querySelectorAll('span, a')) { const v = dateLike(d.textContent); if (v) { dateText = v; break; } } }
+                            if (text) out.push({ index: idx, text, caption: text, title: text, author: linkEl ? linkEl.textContent.trim() : 'unknown', url: linkEl ? linkEl.href : '', dateText });
                         } catch(e) {}
                     });
                     return out;

@@ -267,9 +267,10 @@ async function syncServerlessLink(serverlessId, url, { status = 'ACTIVE', health
     searchValue: serverlessId,
     data,
   }, { retries: 2 });
-  if (res && res.success) log(`links.${serverlessId} synced`, JSON.stringify(data));
+  const criticalSkipped = Array.isArray(res?.criticalSkipped) ? res.criticalSkipped : [];
+  if (res && res.success && criticalSkipped.length === 0) log(`links.${serverlessId} synced`, JSON.stringify(data), res.partial ? `skipped=${JSON.stringify(res.skippedHeaders || [])}` : '');
   else serious('links-sync-failed', `links.${serverlessId} sync failed:`, JSON.stringify(res));
-  return !!(res && res.success);
+  return !!(res && res.success && criticalSkipped.length === 0);
 }
 
 async function markServerlessFailed(serverlessId, reason) {
@@ -277,11 +278,40 @@ async function markServerlessFailed(serverlessId, reason) {
     sheetName: 'links',
     searchColumn: 'severlessId',
     searchValue: serverlessId,
-    data: { severlessStatus: 'FAILED', severlessHealth: 'DOWN', severlessHealthReason: String(reason || 'localhost_down') },
+    data: {
+      severlessStatus: 'FAILED',
+      severlessHealth: 'DOWN',
+      severlessHealthReason: String(reason || 'localhost_down'),
+      severlessHealthCheckedAt: new Date().toISOString(),
+    },
   }, { retries: 2 });
-  if (res && res.success) log(`links.${serverlessId} marked FAILED/DOWN (${reason || 'localhost_down'})`);
+  const criticalSkipped = Array.isArray(res?.criticalSkipped) ? res.criticalSkipped : [];
+  if (res && res.success && criticalSkipped.length === 0) log(`links.${serverlessId} marked FAILED/DOWN (${reason || 'localhost_down'})`);
   else serious('links-mark-failed', `links.${serverlessId} mark FAILED failed:`, JSON.stringify(res));
-  return !!(res && res.success);
+  return !!(res && res.success && criticalSkipped.length === 0);
+}
+
+async function markServerlessUnhealthy(serverlessId, reason) {
+  // Remote/public-tunnel outages must NOT force severlessStatus=FAILED.
+  // GAS dispatch reads status; marking FAILED starves campaigns even when
+  // localhost is healthy and the tunnel blip is transient (ECONNRESET, 530, etc.).
+  // Localhost is up in all callers of this helper, so keep status ACTIVE to
+  // allow GAS dispatch/retry, but mark health DOWN for visibility.
+  const res = await callGas('setMultipleCellDataByColumnSearch', {
+    sheetName: 'links',
+    searchColumn: 'severlessId',
+    searchValue: serverlessId,
+    data: {
+      severlessStatus: 'ACTIVE',
+      severlessHealth: 'DOWN',
+      severlessHealthReason: String(reason || 'public_tunnel_unhealthy'),
+      severlessHealthCheckedAt: new Date().toISOString(),
+    },
+  }, { retries: 2 });
+  const criticalSkipped = Array.isArray(res?.criticalSkipped) ? res.criticalSkipped : [];
+  if (res && res.success && criticalSkipped.length === 0) log(`links.${serverlessId} marked ACTIVE/DOWN (${reason || 'public_tunnel_unhealthy'})`);
+  else serious('links-mark-unhealthy', `links.${serverlessId} mark unhealthy failed:`, JSON.stringify(res));
+  return !!(res && res.success && criticalSkipped.length === 0);
 }
 
 async function syncOpencodeSettings(aiBaseUrl, { status = 'ACTIVE', reason } = {}) {
@@ -316,10 +346,20 @@ async function migrateCookieServerUrls(oldUrl, newUrl) {
 async function healServerlessTunnel(opCurrentUrl) {
   if (STABLE_SERVERLESS_URL) {
     const stable = STABLE_SERVERLESS_URL + '/';
-    const pub = await pingServerlessUrl(stable);
+    let pub = await pingServerlessUrl(stable);
     if (!pub.ok) {
-      log(`links.${SERVERLESS_ID} stable URL unhealthy (${pub.reason}) ${stable}`);
-      await markServerlessFailed(SERVERLESS_ID, `stable_url_unhealthy:${pub.reason}`);
+      await sleep(3000);
+      pub = await pingServerlessUrl(stable); // one retry for transient ECONNRESET/530
+    }
+    if (!pub.ok) {
+      const local = await pingLocalServerlessWithDiagnostics();
+      log(`links.${SERVERLESS_ID} stable URL unhealthy (${pub.reason}) ${stable} local=${local.ok ? 'up' : 'down:' + local.reason}`);
+      if (!local.ok) {
+        await markServerlessFailed(SERVERLESS_ID, `localhost_down:${local.reason}`);
+      } else {
+        // Public tunnel/probe issue but localhost alive: do not set FAILED (starves GAS dispatch).
+        await markServerlessUnhealthy(SERVERLESS_ID, `stable_url_unhealthy:${pub.reason}`);
+      }
       return null;
     }
     const row = await getLinksRow(SERVERLESS_ID);
@@ -357,7 +397,11 @@ async function healServerlessTunnel(opCurrentUrl) {
     return;
   }
 
-  const pub = await pingServerlessUrl(currentUrl);
+  let pub = await pingServerlessUrl(currentUrl);
+  if (!pub.ok) {
+    await sleep(3000);
+    pub = await pingServerlessUrl(currentUrl); // transient retry
+  }
   const local = await pingLocalServerlessWithDiagnostics();
 
   if (pub.ok) {
@@ -381,12 +425,21 @@ async function healServerlessTunnel(opCurrentUrl) {
     serious('serverless-tunnel-no-url', `links.${SERVERLESS_ID} failed to obtain new serverless cloudflared URL`);
     return;
   }
-  const verify = await pingServerlessUrl(newUrl);
+  let verify = await pingServerlessUrl(newUrl);
+  if (!verify.ok) {
+    await sleep(3000);
+    verify = await pingServerlessUrl(newUrl);
+  }
   if (!verify.ok) {
     // Never publish an unverified URL: that is how the old stale URL stayed in
     // the sheet and caused every GAS resume to fail with a DNS error.
     log(`links.${SERVERLESS_ID} new URL not healthy (${verify.reason}); NOT syncing ${newUrl}`);
-    await markServerlessFailed(SERVERLESS_ID, `new_url_unhealthy:${verify.reason}`);
+    const localAfter = await pingLocalServerlessWithDiagnostics();
+    if (!localAfter.ok) {
+      await markServerlessFailed(SERVERLESS_ID, `localhost_down:${localAfter.reason}`);
+    } else {
+      await markServerlessUnhealthy(SERVERLESS_ID, `new_url_unhealthy:${verify.reason}`);
+    }
     return;
   }
   await syncServerlessLink(SERVERLESS_ID, newUrl, { status: 'ACTIVE', health: 'OK' });

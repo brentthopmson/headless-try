@@ -17,6 +17,8 @@ import { getAccountUsage, updateAccountUsage } from './hubUpdater.js';
 import { createTally, stepQuotaAction, accountStep } from './quotaActions.js';
 import { resolveCommentPolicy } from './commentPolicy.js';
 import { screenTargets, isTargetApproved } from './commentTargeting.js';
+import { buildPostDatePromptLine } from './postDateContext.js';
+import { buildCommentRoleGrounding, buildTimeGrounding } from './commentGrounding.js';
 
 const { toLimitActions } = limitsCore;
 
@@ -55,10 +57,21 @@ export function campaignVoiceBlock(socialStrategyPrompt, placement = '') {
  * question", follower rules, etc.) — those belong in the campaign prompt.
  * Without a strategy the legacy platform prompt is used as fallback.
  */
+export const HUMAN_COMMENT_GUARDRAILS = [
+  'OUTPUT RULES (strict):',
+  '- Return only the final comment/reply text. No preamble, labels, quotes, markdown, asterisks, bullets, hashtags, or explanations.',
+  '- Sound like a real person casually commenting; be specific to the post/comment context. Never sound promotional, robotic, or templated.',
+  '- Keep it short and natural: 1 sentence, max 220 characters.',
+  '- Do not mention being AI, do not narrate what you are doing, and do not write "Here is my reply/comment".',
+  '- Do not claim to be the post author or the person being replied to; avoid invented personal details.',
+  '- For replies: the comment may be addressed to the post creator or someone else, not you. Do not answer as if it was directed at you unless it explicitly addresses you; respond as a third-party observer when appropriate.'
+].join('\n');
+
 export function structuralTaskLine(socialStrategyPrompt, platformFallback) {
-  return String(socialStrategyPrompt || '').trim()
+  const base = String(socialStrategyPrompt || '').trim()
     ? 'Task: Write one public comment/reply for the placement described above, in the campaign voice above.'
     : `Task: ${String(platformFallback || 'Write a natural comment.').trim()}`;
+  return `${base}\n${HUMAN_COMMENT_GUARDRAILS}`;
 }
 
 // ==================== Profile Download ====================
@@ -1331,6 +1344,13 @@ export async function executeWorkflow(page, workflow, context, platformConfig, a
                         const strategyForWorkflow = stepContext.socialStrategyPrompt
                             || (typeof context === 'object' && context?.socialStrategyPrompt)
                             || '';
+                        const isReply = step.action === 'aiGenerateReply';
+                        const wfPostOwner = String(replaceContext.author || replaceContext.postOwner || stepContext.author || 'author').replace(/^@+/, '');
+                        const wfCommenter = String(replaceContext.commenter || replaceContext.commentAuthor || replaceContext.username || 'unknown').replace(/^@+/, '');
+                        const wfCommentText = String(replaceContext.commentText || replaceContext.targetText || replaceContext.text || replaceContext.capturedComment || replaceContext.comment || '').slice(0, 240);
+                        const wfPostDateLine = String(replaceContext.postDateLine || stepContext.postDateLine || buildPostDatePromptLine(replaceContext.postDateText || replaceContext.postDate || stepContext.postDateText || stepContext.postDate || '')).trim();
+                        const wfRoleGrounding = buildCommentRoleGrounding({ kind: isReply ? 'reply' : 'comment', postOwner: wfPostOwner, commenter: wfCommenter, commentText: wfCommentText });
+                        const wfTimeGrounding = buildTimeGrounding(wfPostDateLine);
                         let rawFull;
                         if (String(strategyForWorkflow || '').trim()) {
                             // ENGINE = structure + raw data only. Drop the
@@ -1338,14 +1358,14 @@ export async function executeWorkflow(page, workflow, context, platformConfig, a
                             const dataLines = Object.entries(replaceContext)
                                 .filter(([k]) => !['socialStrategyPrompt', 'prompt', 'action'].includes(String(k)))
                                 .map(([k, v]) => `${k}: ${String(v ?? '').slice(0, 2000)}`);
-                            rawFull = `${structuralTaskLine(strategyForWorkflow, '')}\n\nSTRUCTURAL CONTEXT (observed data):\n${dataLines.join('\n')}\nBefore writing, determine: who posted this, who appears in the media, and who the existing comments are addressing.`;
+                            rawFull = `${structuralTaskLine(strategyForWorkflow, '')}\n\n${wfRoleGrounding}\n${wfTimeGrounding}\n\nSTRUCTURAL CONTEXT (observed data):\n${dataLines.join('\n')}\nBefore writing, determine: who posted this, who appears in the media, and who the existing comments are addressing.`;
                         } else {
                             // Legacy fallback: no campaign strategy, keep the platform prompt.
                             rawFull = Object.entries(replaceContext).reduce((p, [key, val]) => {
                                 return p.replace(new RegExp(`\\{${key}\\}`, 'g'), String(val ?? ''));
                             }, prompt);
+                            rawFull = `${wfRoleGrounding}\n${wfTimeGrounding}\n\n${rawFull}`;
                         }
-                        const isReply = step.action === 'aiGenerateReply';
                         // CENTRAL TARGETING: screen the observed comments once, then
                         // skip generation for targets the campaign wouldn't reply to.
                         if (targetedComments && isReply) {
@@ -1394,8 +1414,9 @@ export async function executeWorkflow(page, workflow, context, platformConfig, a
                                 commentGenerationBlocked = true;
                                 logger.info('[executeWorkflow] AI generation unavailable — comment/reply will be skipped (no fallback text).');
                             } else {
-                                results[step.resultKey || 'generated'] = gated || 'Great content!';
-                                commentGenerationBlocked = false;
+                                results[step.resultKey || 'generated'] = gated;
+                                commentGenerationBlocked = !gated;
+                                if (!gated) logger.info('[executeWorkflow] AI generation unavailable/invalid - comment/reply will be skipped (no fallback text).');
                             }
                         } catch (e) {
                             logger.error(`[executeWorkflow] AI generation failed: ${e.message}`);
@@ -1404,7 +1425,7 @@ export async function executeWorkflow(page, workflow, context, platformConfig, a
                                 commentGenerationBlocked = true;
                                 logger.info('[executeWorkflow] AI generation failed — comment/reply will be skipped (no fallback text).');
                             } else {
-                                results[step.resultKey || 'generated'] = 'Great content!';
+                                results[step.resultKey || 'generated'] = ''; commentGenerationBlocked = true;
                             }
                         }
                         break;

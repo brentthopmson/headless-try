@@ -14,7 +14,9 @@ import { DOMHelpers, checkGate, consumeAction, campaignVoiceBlock, structuralTas
 import { getPlatformLimits } from '../../_shared/limits.js';
 import { capturePostFrames, fetchPosterImageBase64 } from '../../_shared/routeHelper.js';
 import limitsCore from '../../_shared/limitsCore.js';
-import { navigateAndWaitGeneric, isPostLikedGeneric, isConfidentlyUnlikedGeneric, genericLike, ensureCommentsVisibleGeneric, extractCommentsGeneric, postCommentGeneric } from './GenericHelpers.js';
+import { buildPostDatePromptLine } from '../../_shared/postDateContext.js';
+import { buildCommentRoleGrounding, buildTimeGrounding } from '../../_shared/commentGrounding.js';
+import { navigateAndWaitGeneric, isPostLikedGeneric, isConfidentlyUnlikedGeneric, genericLike, ensureCommentsVisibleGeneric, extractCommentsGeneric, postCommentGeneric, extractPostDateGeneric } from './GenericHelpers.js';
 import { runCommentWaves } from '../../_shared/commentWaveEngine.js';
 import { isSocialCampaignPaused, getSocialStopState } from '../../_shared/pauseCheck.js';
 import { resolveCommentPolicy } from '../../_shared/commentPolicy.js';
@@ -25,25 +27,30 @@ function stripMentions(text) {
     return String(text || '').replace(/@[A-Za-z0-9._-]+/g, ' ').replace(/@+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 function sanitizeTypedText(text, maxChars = 0, keepMentions = true) {
-    let s = normalizeTypedDashes(text).replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
-    s = s.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/[\x00-\x1F\x7F]/g, ' ');
-    s = s.replace(/<\/?\s*[A-Za-z][^>]*?>/g, ' ');
-    if (/^<!doctype|^<html/i.test(s.trimStart().slice(0, 40))) return '';
-    const f = s.trim().match(/^```(?:json|text|markdown)?\s*\n([\s\S]*?)\n\s*```\s*$/i);
-    if (f) s = f[1];
-    s = s.replace(/^["']|["']$/g, '').trim().replace(/\n{2,}/g, ' ').trim();
-    if (!keepMentions) s = stripMentions(s);
-    if (maxChars && s.length > maxChars) {
-        const cut = s.slice(0, maxChars);
-        const sp = cut.lastIndexOf(' ');
-        s = (sp > maxChars * 0.7 ? cut.slice(0, sp) : cut).trim();
-    }
-    // Never post a mid-sentence fragment.
-    if (s && /[A-Za-zÀ-ÿ0-9,;:\-–—]$/.test(s)) {
-        const closed = s.replace(/[,;:\-–—\s]+$/, '');
-        s = closed ? closed + '.' : '';
-    }
-    return s;
+    let t = normalizeTypedDashes(String(text ?? '')).replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+    t = t.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/[\x00-\x1F\x7F]/g, ' ');
+    t = t.replace(/<\/?\s*[A-Za-z][^>]*?>/g, ' ');
+    if (/^<!doctype|^<html/i.test(t.trimStart().slice(0, 40))) return '';
+    const f = t.trim().match(/^```(?:json|text|markdown)?\s*\n([\s\S]*?)\n\s*```\s*$/i);
+    if (f) t = f[1];
+    t = t.replace(/```[\s\S]*?```/g, ' ').replace(/```/g, ' ');
+    t = t.replace(/^\s*(?:here(?:'s| is)\s+(?:my|a|the)\s+(?:public\s+)?(?:reply|comment|response)[^:\n]*[:\-\u2014]\s*)/i, '');
+    t = t.replace(/^\s*(?:reply|comment|response|answer|output)\s*[:\-\u2014]\s*/i, '');
+    t = t.replace(/^\s*(?:sure[,!. ]+|of course[,!. ]+|absolutely[,!. ]+|certainly[,!. ]+)/i, '');
+    t = t.replace(/^\s*as an ai(?: language model)?[^.!\n]*[.!\n]\s*/i, '');
+    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1');
+    t = t.replace(/^#{1,6}\s+/gm, '').replace(/^\s*[-*+]\s+/gm, '').replace(/^\s*\d+[.)]\s+/gm, '').replace(/^>\s?/gm, '');
+    t = t.replace(/[*_~`]+/g, '').replace(/\|/g, ' ').replace(/^\s*[-=]{3,}\s*$/gm, ' ');
+    t = t.replace(/^["'\u201C\u201D\u2018\u2019]+|["'\u201C\u201D\u2018\u2019]+$/g, '').trim();
+    t = t.replace(/\r\n?/g, '\n').replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!keepMentions) t = stripMentions(t);
+    t = t.replace(/\s+/g, ' ').trim();
+    const hardMax = maxChars && maxChars > 0 ? maxChars : 280;
+    if (t.length > hardMax) { const cut = t.slice(0, hardMax); const sp = cut.lastIndexOf(' '); t = (sp > hardMax * 0.6 ? cut.slice(0, sp) : cut).trim(); }
+    if (t && /[A-Za-z0-9,;:\-]$/.test(t)) t = t.replace(/[,;:\-\s]+$/, '') + '.';
+    if (!t || /as an ai/i.test(t)) return '';
+    if (t.replace(/[^A-Za-z0-9]/g, '').length < 2) return '';
+    return t;
 }
 
 // STRUCTURAL placement only — identity, tone and wording belong to the campaign.
@@ -254,28 +261,42 @@ export async function runGenericEngagement(page, opts) {
 
         // --- like/upvote (verified, fire-and-forget) ---
         let likeDone = false;
-        if (actionExhausted.like) { logger.info(`${label} like per-run cap hit — commenting only`); }
+        let alreadyLiked = false;
+        if (actionExhausted.like) { logger.info(`${label} like per-run cap hit - commenting only`); }
         else {
         const likeGate = await checkGate(platform, profileId, 'like');
-        if (!likeGate.allowed) { logger.info(`${label} like quota exhausted (${likeGate.reason}) — commenting only`); markExhausted('like', likeGate.reason || 'quota'); }
+        if (!likeGate.allowed) { logger.info(`${label} like quota exhausted (${likeGate.reason}) - commenting only`); markExhausted('like', likeGate.reason || 'quota'); }
         else {
             const r = await genericLike(page, likeSel, `[generic:${taskId}]`);
+            alreadyLiked = !!r.already;
             likeDone = !!(r.liked || r.already);
-            if (likeDone) await countAction('like');
-            else logger.warn(`${label} like click failed (${r.reason || r.why}) — continuing to comment`);
+            if (r.liked) await countAction('like');
+            else if (r.already) logger.info(`${label} already liked/interacted - skipping comment/AI for this post.`);
+            else logger.warn(`${label} like click failed (${r.reason || r.why}) - continuing to comment`);
             await pause(600, 1200);
         }
+        }
+
+        // Never comment on posts already liked/interacted by this account.
+        if (alreadyLiked) {
+            results.push({ keyword: kw, url: v.url, author: v.author, status: 'already_liked', reason: 'main_post_already_liked' });
+            return 'ok';
         }
 
         // --- comments context (best-effort extract) ---
         await ensureCommentsVisibleGeneric(page, platformConfig, `[generic:${taskId}]`);
         const comments = await extractCommentsGeneric(page, platformConfig);
         if (!allowComments) {
-            logger.info(`${label} allowComments=OFF — like-only mode, skipping comments analysis and reply waves.`);
+            logger.info(`${label} allowComments=OFF - like-only mode, skipping comments analysis and reply waves.`);
             results.push({ keyword: kw, url: v.url, author: v.author, status: 'comment_skipped_master_off', comment: '' });
             return likeDone ? 'ok' : 'fail';
         }
-        const commentLines = comments.filter(c => c.text).slice(0, 10).map(c => `- ${c.username ? c.username + ': ' : ''}${String(c.text).slice(0, 200)}`).join('\n');
+        let postDateRaw = v.dateText || v.postDateText || v.postDate || '';
+        if (!postDateRaw) postDateRaw = await extractPostDateGeneric(page).catch(() => '');
+        const postDateLine = buildPostDatePromptLine(postDateRaw);
+        v.postDateText = v.postDateText || postDateRaw || '';
+        v.postDateLine = postDateLine;
+        const commentLines = comments.filter(c => c.text).slice(0, 30).map(c => `- ${c.username ? c.username + ': ' : ''}${String(c.text).replace(/\s+/g,' ').trim().slice(0, 200)}`).join('\n');
 
         // --- analyze: MEDIA first (prioritized), text (caption + comments) always kept ---
         // If media is missing / can't be downloaded / AI can't analyze it, the
@@ -289,10 +310,11 @@ export async function runGenericEngagement(page, opts) {
             const context = [
                 `Caption/title: ${caption || 'n/a'}`,
                 `Author: ${v.author || 'unknown'}`,
-                commentLines ? `Existing comments:\n${commentLines}` : 'Existing comments: none visible',
+                postDateLine,
+                commentLines ? `Existing comments (up to 30):\n${commentLines}` : 'Existing comments: none visible',
             ].join('\n');
             const basePrompt = platformConfig.aiPrompts?.analyzePost || platformConfig.aiPrompts?.analyzeVideo || 'Summarize this post.';
-            const analyzePrompt = `${basePrompt}\n\nDescribe this post neutrally from a viewer's perspective (it was NOT made for you).\n\nPost:\n${context}`;
+            const analyzePrompt = `${basePrompt}\n\n${buildTimeGrounding(postDateLine)}\nDescribe this post neutrally from a viewer's perspective (it was NOT made for you).\n\nPost:\n${context}`;
             textAnalysis = ai ? String(await ai.generate(analyzePrompt) || '') : context;
 
             if (ai) {
@@ -305,7 +327,7 @@ export async function runGenericEngagement(page, opts) {
                 if (mediaImages.length) {
                     try {
                         const multi = mediaImages.length > 1;
-                        const mediaPrompt = `${basePrompt}\n\n${multi ? `These are ${mediaImages.length} images from the post (cover first, then sequential frames). Describe what is ACTUALLY shown — people, actions, objects, on-screen text, overall topic.` : 'This image shows the post itself (a photo or video frame). Describe what is actually shown.'} Use the caption/comments below for context, but PRIORITIZE the media.\n\nCaption: ${caption || 'n/a'}\nAuthor: ${v.author || 'unknown'}\nExisting comments:\n${commentLines || 'none yet'}`;
+                        const mediaPrompt = `${basePrompt}\n\n${buildTimeGrounding(postDateLine)}\n${multi ? `These are ${mediaImages.length} images from the post (cover first, then sequential frames). Describe what is ACTUALLY shown - people, actions, objects, on-screen text, overall topic.` : 'This image shows the post itself (a photo or video frame). Describe what is actually shown.'} Use the caption/comments below for context, but PRIORITIZE the media.\n\n${postDateLine}\nCaption: ${caption || 'n/a'}\nAuthor: ${v.author || 'unknown'}\nExisting comments (up to 30):\n${commentLines || 'none yet'}`;
                         const visionResult = String(await ai.generate(mediaPrompt, { frameBase64s: mediaImages, timeoutMs: 90000 }) || '').trim();
                         const weakMedia = !visionResult || visionResult.length < 30 || /^(could not analyze|ai not available|no ai providers)/i.test(visionResult);
                         if (!weakMedia) {
@@ -362,11 +384,13 @@ export async function runGenericEngagement(page, opts) {
             // ENGINE = structure + raw observations; no voice/tone/tactics here.
             const postContext = [
                 'POST CONTEXT (observed data):',
+                buildCommentRoleGrounding({ kind: 'comment', postOwner: v.author || 'author' }),
+                buildTimeGrounding(postDateLine),
                 `Post owner: @${v.author || 'author'}`,
                 `Caption/title: ${String(v.caption || v.title || '').slice(0, 600) || '(none observed)'}`,
                 `Media analysis: ${String(analyzed || '').slice(0, 2000) || '(none observed)'}`,
-                commentLines ? `Existing comments:\n${commentLines.slice(0, 800)}` : 'Existing comments: (none observed)',
-                'Before writing, determine: who posted this, who appears in the media, and who the existing comments are addressing.',
+                commentLines ? `Existing comments (up to 30):\n${commentLines}` : 'Existing comments: (none observed)',
+                'Before writing, determine: who posted this, who appears in the media, and who the existing comments are addressing. Do not assume recency when post date is old/unknown.',
             ].join('\n');
             const voiceBlock = campaignVoiceBlock(socialStrategyPrompt, placementMain(platform, v.author || 'author'));
             const genPrompt = `${voiceBlock}\n\n${structuralTaskLine(socialStrategyPrompt, platformConfig.aiPrompts?.generateReply || platformConfig.aiPrompts?.generateComment)}\n\n${postContext}`;
@@ -393,6 +417,8 @@ export async function runGenericEngagement(page, opts) {
                 maxRepliesPerPost, allowComments, requireAiForComments, targetedComments, targetScreen,
                 author: v.author || 'author', socialStrategyPrompt,
                 analysisText: analyzed, aiOverride: ai, log: logger,
+                postDateLine,
+                commentContext: commentLines,
             });
             wavesDone = wave.replies || 0;
             for (const [k, n] of Object.entries(wave.quota || {})) quotaTally[k] = (quotaTally[k] || 0) + n;

@@ -8,7 +8,9 @@ import { screenTargets, isTargetApproved } from '../_shared/commentTargeting.js'
 import { getPlatformLimits } from '../_shared/limits.js';
 import { updateAccountStatus } from '../_shared/hubUpdater.js';
 import limitsCore from '../_shared/limitsCore.js';
-import { isTikTokCaptchaVisible, solveTikTokAudioCaptcha, isTikTokLoggedOut, navigateAndWait, ensureCommentsVisible, isPostLiked, isConfidentlyUnliked, readCommentsPanelCount, dismissCookieBanner } from './platformHelper/TikTokHelpers.js';
+import { isTikTokCaptchaVisible, solveTikTokAudioCaptcha, isTikTokLoggedOut, navigateAndWait, ensureCommentsVisible, isPostLiked, isConfidentlyUnliked, readCommentsPanelCount, dismissCookieBanner, dismissTikTokPromoDialogs, extractTikTokPostDate } from './platformHelper/TikTokHelpers.js';
+import { buildPostDatePromptLine } from '../_shared/postDateContext.js';
+import { buildCommentRoleGrounding, buildTimeGrounding } from '../_shared/commentGrounding.js';
 import { getAccountPostStatuses, markPostEngaged, getCampaignSettings, isPostInteracted } from '../../campaign/_shared/pipelineUtils.js';
 import { getSocialStopState } from '../_shared/pauseCheck.js';
 import { forceCloseCampaignBrowsers } from '../../../utils/browserRegistry.js';
@@ -34,6 +36,8 @@ const POST_LIKE_RETRY_EVERY = 10;
 // Max locate/reply attempts per comment across waves (virtualized lists can
 // unmount an item before we reach it; give it a second wave).
 const MAX_COMMENT_ATTEMPTS = 3;
+// Max existing comments included in AI context for better post/thread understanding.
+const MAX_CONTEXT_COMMENTS = 30;
 // Comment panel scroll candidates (the most-overflowing visible one is used).
 const COMMENT_SCROLL_SELECTORS = "div[class*='DivCommentMain'], div[class*='DivCommentListContainer'], div[class*='DivTabContainer']";
 
@@ -49,37 +53,67 @@ export function stripMentions(text) {
         .trim();
 }
 
-// Final gate for any AI text that will be TYPED into TikTok (comment/reply):
-// HTML/script stripping + control removal + single-line collapse so model
-// markup/JSON garbage can never post verbatim. Returns '' when nothing
-// postable remains (caller falls back / skips).
+// Final gate for any AI text that will be TYPED into social comments/replies:
+// strips HTML/control chars, markdown, AI meta preambles, and enforces a human
+// plain-text shape. Returns '' when nothing postable remains (caller skips).
 export function sanitizeTypedText(text, maxChars = 0, keepMentions = false) {
-    let s = normalizeTypedDashes(text).replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+    let s = normalizeTypedDashes(String(text ?? ''));
+    s = s.replace(/<(script|style|iframe|object|embed)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
     s = s.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/[\x00-\x1F\x7F]/g, ' ');
     s = s.replace(/<\/?\s*[A-Za-z][^>]*?>/g, ' ');
     if (/^<!doctype|^<html/i.test(s.trimStart().slice(0, 40))) return '';
+
+    // Remove fenced code blocks / markdown wrappers.
     const fenced = s.trim().match(/^```(?:json|text|markdown)?\s*\n([\s\S]*?)\n\s*```\s*$/i);
     if (fenced) s = fenced[1];
-    s = s.replace(/^["']|["']$/g, '').trim().replace(/\n{2,}/g, ' ').trim();
+    s = s.replace(/```[\s\S]*?```/g, ' ').replace(/```/g, ' ');
+
+    // Strip common AI meta preambles/labels before content.
+    s = s.replace(/^\s*(?:here(?:'s| is)\s+(?:my|a|the)\s+(?:public\s+)?(?:reply|comment|response)[^:\n]*[:\-\u2014]\s*)/i, '');
+    s = s.replace(/^\s*(?:reply|comment|response|answer|output)\s*[:\-\u2014]\s*/i, '');
+    s = s.replace(/^\s*(?:sure[,!. ]+|of course[,!. ]+|absolutely[,!. ]+|certainly[,!. ]+)/i, '');
+    s = s.replace(/^\s*as an ai(?: language model)?[^.!\n]*[.!\n]\s*/i, '');
+
+    // Markdown/formatting to plain text.
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1');
+    s = s.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, '$1');
+    s = s.replace(/^#{1,6}\s+/gm, '');
+    s = s.replace(/^\s*[-*+]\s+/gm, '');
+    s = s.replace(/^\s*\d+[.)]\s+/gm, '');
+    s = s.replace(/^>\s?/gm, '');
+    s = s.replace(/[*_~`]+/g, '');
+    s = s.replace(/\|/g, ' ');
+    s = s.replace(/^\s*[-=]{3,}\s*$/gm, ' ');
+
+    s = s.replace(/^["'\u201C\u201D\u2018\u2019]+|["'\u201C\u201D\u2018\u2019]+$/g, '').trim();
+    s = s.replace(/\r\n?/g, '\n').replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
+
     // keepMentions (replies): preserve @name so the response is personalized.
     if (!keepMentions) s = stripMentions(s);
-    // NO length truncation by default. The user wants the full comment posted;
-    // passing maxChars > 0 still trims only for explicit callers.
-    if (maxChars && s.length > maxChars) {
-        const cut = s.slice(0, maxChars);
+    s = s.replace(/\s+/g, ' ').trim();
+
+    // Hard cap for public social comments/replies. Default 280 keeps it human;
+    // callers may pass a smaller maxChars.
+    const hardMax = maxChars && maxChars > 0 ? maxChars : 280;
+    if (s.length > hardMax) {
+        const cut = s.slice(0, hardMax);
         const sp = cut.lastIndexOf(' ');
-        s = (sp > maxChars * 0.7 ? cut.slice(0, sp) : cut).trim();
+        s = (sp > hardMax * 0.6 ? cut.slice(0, sp) : cut).trim();
     }
+
     // Never post a mid-sentence fragment: close an unfinished line cleanly.
-    // Only letters/numbers/trailing separators count as "unfinished" — real
-    // terminal punctuation, quotes, brackets, and emoji are left alone.
-    if (s && /[A-Za-zÀ-ÿ0-9,;:\-–—]$/.test(s)) {
-        const closed = s.replace(/[,;:\-–—\s]+$/, '');
+    if (s && /[A-Za-z0-9,;:\-]$/.test(s)) {
+        const closed = s.replace(/[,;:\-\s]+$/, '');
         s = closed ? closed + '.' : '';
     }
+
+    // Reject obvious AI junk/meta remnants.
+    if (!s) return '';
+    if (/^(here'?s|sure|ok(?:ay)?|certainly|absolutely)[!. ]*$/i.test(s)) return '';
+    if (/as an ai/i.test(s)) return '';
+    if (s.replace(/[^A-Za-z0-9]/g, '').length < 2) return '';
     return s;
 }
-
 // ==================== Data Fetching & Caching ====================
 
 let appScriptDataCache = null;
@@ -947,6 +981,7 @@ export async function runSearchInteractEngagement(page, opts) {
                     // TikTok renders a cookie-consent banner that overlays the
                     // composer and silently swallows replies — dismiss it up front.
                     await dismissCookieBanner(page, `[engage:${taskId}]`);
+                    await dismissTikTokPromoDialogs(page, `[engage:${taskId}]`);
 
                     if (await enforceTikTokInteractionViability(`post ${rIdx + 1}`, { keyword, url: video.url, author: video.author })) break;
 
@@ -1142,6 +1177,8 @@ export async function runSearchInteractEngagement(page, opts) {
                         analysisMode = 'like_only';
                         logger.info(`[engage:${taskId}] allowComments=OFF — skipping AI post analysis (like-only mode; ${aiComments.length} comments available for likes).`);
                     } else {
+                    let postDateInfo = { raw: '', isoDate: '', ageText: 'unknown', confidence: 'none', promptLine: buildPostDatePromptLine('') };
+                    let postDateLine = postDateInfo.promptLine;
                     try {
                         const descText = await page.evaluate((sel) => {
                             const el = document.querySelector(sel);
@@ -1156,20 +1193,27 @@ export async function runSearchInteractEngagement(page, opts) {
                             const parseFunc = new Function('items', 'return (' + cExtractor.parseFunction + '\n)(items);');
                             aiComments = await page.$$eval(cExtractor.selector, parseFunc).catch(() => []) || [];
                         }
+                        postDateInfo = await extractTikTokPostDate(page, `[engage:${taskId}]`).catch(() => ({ raw: '', isoDate: '', ageText: 'unknown', confidence: 'none', promptLine: buildPostDatePromptLine('') }));
+                        postDateLine = postDateInfo?.promptLine || buildPostDatePromptLine('');
+                        video.postDateText = postDateInfo?.raw || '';
+                        video.postDateIso = postDateInfo?.isoDate || '';
+                        video.postAgeText = postDateInfo?.ageText || 'unknown';
+                        video.postDateLine = postDateLine;
                         commentLines = aiComments
                             .filter(c => c.text)
-                            .slice(0, 10)
-                            .map(c => `- ${c.username ? c.username + ': ' : ''}${c.text}`)
+                            .slice(0, MAX_CONTEXT_COMMENTS)
+                            .map(c => `- ${c.username ? c.username + ': ' : ''}${String(c.text).replace(/\s+/g, ' ').trim().slice(0, 200)}`)
                             .join('\n');
 
                         const postContext = [
                             `Caption: ${caption || 'n/a'}`,
                             `Author: ${video.author || 'unknown'}`,
+                            postDateLine,
                             commentLines
-                                ? `Existing comments (what people are saying):\n${commentLines}`
+                                ? `Existing comments (what people are saying, up to ${MAX_CONTEXT_COMMENTS}):\n${commentLines}`
                                 : 'Existing comments: none yet',
                         ].join('\n');
-                        const analyzePrompt = `${platformConfig.aiPrompts?.analyzeVideo || 'Summarize this post.'}\n\nUnderstand this post from its caption and the existing comments — the comments reveal what the post is about.\n\nPost:\n${postContext}`;
+                        const analyzePrompt = `${platformConfig.aiPrompts?.analyzeVideo || 'Summarize this post.'}\n\n${buildTimeGrounding(postDateLine)}\nUnderstand this post from its caption, post date, and existing comments - the comments reveal what the post is about and what already happened.\n\nPost:\n${postContext}`;
                         textAnalysis = ai ? await ai.generate(analyzePrompt) : postContext;
                     } catch (e) {
                         logger.warn(`[engage:${taskId}] AI text analysis failed: ${e.message}`);
@@ -1208,7 +1252,7 @@ export async function runSearchInteractEngagement(page, opts) {
                         if (mediaImages.length) {
                             try {
                                 const multi = mediaImages.length > 1;
-                                const mediaPrompt = `${platformConfig.aiPrompts?.analyzeVideo || 'Summarize this post.'}\n\n${multi ? `These are ${mediaImages.length} images from the post (the first is its cover/thumbnail, then sequential video frames in order). Describe what is ACTUALLY shown across them — people, actions, objects, on-screen text, and the overall topic.` : 'This is an image of the post itself (a photo or a video frame). Describe what is actually shown in it.'} Use the caption and comments below for context, but PRIORITIZE what the media shows.\n\nCaption: ${caption || 'n/a'}\nAuthor: ${video.author || 'unknown'}\nExisting comments:\n${commentLines || 'none yet'}`;
+                                const mediaPrompt = `${platformConfig.aiPrompts?.analyzeVideo || 'Summarize this post.'}\n\n${buildTimeGrounding(postDateLine)}\n${multi ? `These are ${mediaImages.length} images from the post (the first is its cover/thumbnail, then sequential video frames in order). Describe what is ACTUALLY shown across them - people, actions, objects, on-screen text, and the overall topic.` : 'This is an image of the post itself (a photo or a video frame). Describe what is actually shown in it.'} Use the caption and comments below for context, but PRIORITIZE what the media shows.\n\n${postDateLine}\nCaption: ${caption || 'n/a'}\nAuthor: ${video.author || 'unknown'}\nExisting comments (up to ${MAX_CONTEXT_COMMENTS}):\n${commentLines || 'none yet'}`;
                                 // Vision is slower — give it a real budget. All images
                                 // go in one call so the model sees cover + frames together.
                                 const visionResult = String(await ai.generate(mediaPrompt, { frameBase64s: mediaImages, timeoutMs: 90000 }) || '').trim();
@@ -1289,38 +1333,62 @@ export async function runSearchInteractEngagement(page, opts) {
                             logger.info(`[engage:${taskId}] Post-comment quota reached — skipping main comment only, continuing other actions.`);
                         }
                     }
+                                        const isBadHumanComment = (txt) => {
+                        const t = String(txt || '').trim();
+                        if (!t) return 'empty';
+                        if (t.length < 2) return 'too_short';
+                        if (t.length > 280) return 'too_long';
+                        if (/[#*_\`\[\]<>]/.test(t) || /(^|\s)([-*]|\d+\.)\s/.test(t)) return 'markdown';
+                        if (/\b(as an ai|here'?s (my|a|the) (reply|comment)|sure[,!]?\s|i can help|happy to help)\b/i.test(t)) return 'ai_meta';
+                        if (/\n/.test(t)) return 'multiline';
+                        return '';
+                    };
+                    const generateHumanComment = async (prompt, label) => {
+                        if (!ai) return '';
+                        let raw = '';
+                        try { raw = await ai.generate(prompt); } catch (e) { logger.warn(`[engage:${taskId}] ${label} generation failed: ${e.message}`); return ''; }
+                        let clean = sanitizeTypedText(raw, 220, false);
+                        let bad = isBadHumanComment(clean);
+                        if (!bad) return clean;
+                        logger.warn(`[engage:${taskId}] ${label} rejected (${bad}) - regenerating once. raw="${String(raw).slice(0, 80)}"`);
+                        try {
+                            raw = await ai.generate(prompt + '\n\nREWRITE STRICTLY: plain human text only, 1 short natural sentence, max 220 chars, no markdown, no preamble, no quotes, no hashtags, no emojis spam.');
+                        } catch (e) { logger.warn(`[engage:${taskId}] ${label} regen failed: ${e.message}`); return ''; }
+                        clean = sanitizeTypedText(raw, 220, false);
+                        bad = isBadHumanComment(clean);
+                        if (bad) { logger.warn(`[engage:${taskId}] ${label} rejected after regen (${bad}) - skipping.`); return ''; }
+                        return clean;
+                    };
+
                     if (!skipMainCommentAction) try {
-                        const recentLines = aiComments.filter(c => c.text).slice(0, 5).map(c => `- ${c.text.slice(0, 120)}`).join('\n');
-                        // ENGINE = structure + raw observations. Voice, tone, wording
-                        // and all engagement tactics come from the campaign prompt.
+                        const recentLines = aiComments.filter(c => c.text).slice(0, MAX_CONTEXT_COMMENTS).map(c => `- ${c.username ? c.username + ': ' : ''}${String(c.text).replace(/\s+/g, ' ').trim().slice(0, 200)}`).join('\n');
                         const postContext = [
                             'POST CONTEXT (observed data):',
+                            buildCommentRoleGrounding({ kind: 'comment', postOwner: video.author || 'author' }),
+                            buildTimeGrounding(postDateLine),
                             `Post owner: @${video.author || 'author'}`,
                             `Caption/description: ${String(caption || '').slice(0, 600) || '(none observed)'}`,
                             `Media analysis: ${String(analyzedVideo || '').slice(0, 2000) || '(none observed)'}`,
-                            recentLines ? `Existing comments:\n${recentLines}` : 'Existing comments: (none observed)',
-                            'Before writing, determine: who posted this, who appears in the media, and who the existing comments are addressing.',
+                            recentLines ? `Existing comments (up to ${MAX_CONTEXT_COMMENTS}, oldest/newest as available):\n${recentLines}` : 'Existing comments: (none observed)',
+                            'Write like a real person who just saw this post. Be specific and casual. Do not summarize like an assistant. Do not assume recency when post date is old/unknown.',
                         ].join('\n');
                         const _voiceBlock = campaignVoiceBlock(socialStrategyPrompt, SEARCH_PLACEMENT_MAIN(video.author || 'author', keyword));
                         const genPrompt = `${_voiceBlock}\n\n${structuralTaskLine(socialStrategyPrompt, platformConfig.aiPrompts?.generateComment)}\n\n${postContext}`;
-                        generatedComment = ai ? sanitizeTypedText(await ai.generate(genPrompt)) : '';
+                        generatedComment = await generateHumanComment(genPrompt, 'Main comment');
                     } catch (e) {
                         logger.warn(`[engage:${taskId}] AI comment generation failed: ${e.message}`);
                         generatedComment = '';
                     }
                     // requireAiForComments guard: never post a non-AI comment.
                     if (!skipMainCommentAction && !generatedComment && requireAiForComments) {
-                        logger.info(`[engage:${taskId}] Main comment skipped: AI required but unavailable.`);
+                        logger.info(`[engage:${taskId}] Main comment skipped: AI required but unavailable/invalid.`);
                         results.push({ keyword, url: video.url, author: video.author, comment: '', status: 'comment_skipped_ai_required' });
                     }
-                    // AI-off fallback (user directive): copy an existing comment
-                    // verbatim instead of a generic "Nice share!". Pick the longest
-                    // substantive comment already on the post. Strip @mentions —
-                    // typing them opens the mention popup and hijacks input.
+                    // AI-off fallback: only when AI is not required. Keep it plain/human.
                     if (!skipMainCommentAction && !generatedComment && !requireAiForComments) {
                         const seed = aiComments
                             .filter(c => c.text && c.text.length >= 8 && c.text.length <= 150)
-                            .map(c => stripMentions(String(c.text).trim()).slice(0, 150))
+                            .map(c => sanitizeTypedText(stripMentions(String(c.text).trim()), 140, false))
                             .filter(t => t.length >= 8)
                             .sort((a, b) => b.length - a.length)[0];
                         if (seed) {
@@ -1329,10 +1397,9 @@ export async function runSearchInteractEngagement(page, opts) {
                         } else {
                             generatedComment = 'Nice share!';
                         }
-                        // User directive: AI-off comment must carry an emoji.
-                        const EMOJIS = ['🔥', '💯', '🙌', '😂', '👏', '😊', '😍', '🤯'];
-                        generatedComment = `${generatedComment} ${EMOJIS[Math.floor(Math.random() * EMOJIS.length)]}`.slice(0, 160);
-                        logger.info(`[engage:${taskId}] AI-off: final comment with emoji: "${generatedComment.substring(0, 60)}..."`);
+                        const EMOJIS = ['🔥','👏','💯','🙌','😮','👍','✨','❤️'];
+                        generatedComment = sanitizeTypedText(`${generatedComment} ${EMOJIS[Math.floor(Math.random() * EMOJIS.length)]}`, 160, false);
+                        logger.info(`[engage:${taskId}] AI-off: final comment: "${generatedComment.substring(0, 60)}..."`);
                     }
                     if (!skipMainCommentAction && generatedComment) {
                         // URL-drift guard: never comment on a post the SPA
@@ -1917,46 +1984,47 @@ export async function runSearchInteractEngagement(page, opts) {
                             try {
                                 const safeAnalysis = String(analyzedVideo || '').slice(0, 1200);
                                 const commenter = String(comment.username || '').replace(/^@+/, '').slice(0, 40);
-                                // Prefer the human display name (e.g. "Olivia Jackson",
-                                // "smiles 😃") over the raw handle for personalization.
                                 const displayName = String(comment.displayName || comment.name || '').replace(/^@+/, '').trim().slice(0, 40) || commenter;
                                 const authorHandle = String(video.author || '').replace(/^@+/, '').slice(0, 40);
                                 const safeComment = String(comment.text || '').slice(0, 300);
-                                // ENGINE = structure + raw observations only.
                                 const _voiceBlock = campaignVoiceBlock(socialStrategyPrompt, SEARCH_PLACEMENT_REPLY(commenter, authorHandle));
-                                const replyPrompt = `${_voiceBlock}\n\n${structuralTaskLine(socialStrategyPrompt, platformConfig.aiPrompts?.replyToComment)}\n\nREPLY CONTEXT (observed data):\nPost owner: @${authorHandle || 'author'}\nComment author: @${commenter || 'unknown'} (display name: ${displayName || 'unknown'})\nMedia analysis: ${safeAnalysis}\nYour earlier comment on this post: ${generatedComment}\nTheir comment: "${safeComment}"\nBefore writing, determine who wrote this comment and who it is addressing.`;
-                                // Reply generation is on the per-comment critical
-                                // path: short cap + no transient retries, fall
-                                // back to one emoji instead of stalling.
+                                const replyPrompt = `${_voiceBlock}\n\n${structuralTaskLine(socialStrategyPrompt, platformConfig.aiPrompts?.replyToComment)}\n\n${buildCommentRoleGrounding({ kind: 'reply', postOwner: authorHandle || 'author', commenter, commentText: safeComment })}\n${buildTimeGrounding(postDateLine)}\n\nREPLY CONTEXT (observed data):\nPost owner: @${authorHandle || 'author'}\nComment author: @${commenter || 'unknown'} (display name: ${displayName || 'unknown'})\n${postDateLine}\nMedia analysis: ${safeAnalysis}\nExisting comments context (up to ${MAX_CONTEXT_COMMENTS}):\n${commentLines || 'none yet'}\nYour earlier comment on this post: ${generatedComment}\nTheir comment: "${safeComment}"\nWrite only the reply text. One short natural human sentence, max 180 chars. No preamble, no markdown, no quotes, no hashtags. Do not answer as if the comment was directed at you unless it explicitly addresses you.`;
                                 const rawReply = (ai && !aiCoolingDown)
-                                    ? await ai.generate(replyPrompt, { maxTokens: 300, timeoutMs: 25000, maxTransientAttempts: 1 })
+                                    ? await ai.generate(replyPrompt, { maxTokens: 120, timeoutMs: 25000, maxTransientAttempts: 1 })
                                     : '';
-                                // Keep @mentions so the reply is personalized; no char cap.
-                                replyText = sanitizeTypedText(rawReply, 0, true);
+                                replyText = sanitizeTypedText(rawReply, 180, true);
+                                let badReply = (typeof isBadHumanComment === 'function') ? isBadHumanComment(replyText) : (!replyText ? 'empty' : '');
+                                if (replyText && badReply) {
+                                    logger.warn(`[engage:${taskId}] Reply rejected (${badReply}) - regenerating once. raw="${String(rawReply).slice(0,80)}"`);
+                                    try {
+                                        const retryRaw = await ai.generate(replyPrompt + '\n\nREWRITE STRICTLY: return only one plain human reply sentence, max 180 chars, no markdown, no preamble, no "here is". Do not answer as if the comment was directed at you unless it explicitly addresses you.', { maxTokens: 80, timeoutMs: 20000, maxTransientAttempts: 1 });
+                                        replyText = sanitizeTypedText(retryRaw, 180, true);
+                                        badReply = (typeof isBadHumanComment === 'function') ? isBadHumanComment(replyText) : (!replyText ? 'empty' : '');
+                                    } catch {}
+                                }
+                                if (badReply) {
+                                    logger.warn(`[engage:${taskId}] Reply rejected after regen (${badReply}) - skipping.`);
+                                    replyText = '';
+                                }
                                 if (!replyText && !aiCoolingDown) {
                                     aiReplyCooldownUntil = Date.now() + 20000;
-                                    logger.warn(`[engage:${taskId}] Reply AI returned empty — emoji fallback for ~20s.`);
+                                    logger.warn(`[engage:${taskId}] Reply AI returned empty/invalid - cooldown ~20s.`);
                                 }
                             } catch (e) {
                                 replyText = '';
                                 if (!aiCoolingDown) {
                                     aiReplyCooldownUntil = Date.now() + 20000;
-                                    logger.warn(`[engage:${taskId}] Reply AI failed (${e.message}) — emoji fallback for ~20s.`);
+                                    logger.warn(`[engage:${taskId}] Reply AI failed (${e.message}) - cooldown ~20s.`);
                                 }
                             }
                             // requireAiForComments guard: never post a non-AI reply.
                             if (!replyText && requireAiForComments) {
-                                logger.info(`[engage:${taskId}] Reply skipped: AI required but unavailable.`);
+                                logger.info(`[engage:${taskId}] Reply skipped: AI required but unavailable/invalid.`);
                                 results.push({ keyword, status: 'reply_skipped_ai_required', commenter: String(comment.username || '').slice(0, 40) });
                             }
-                            // AI-off fallback (user directive): reply is a SINGLE
-                            // random emoji. Nothing else — no seeded text, no
-                            // templates. The previous seed-based fallback duplicated
-                            // the main comment into the reply box (exclusion of
-                            // generatedComment failed because it had an emoji
-                            // appended). One emoji is guaranteed unique-safe.
+                            // AI-off fallback: single emoji only when AI not required.
                             if (!replyText && !requireAiForComments) {
-                                const EMOJIS = ['🔥', '💯', '🙌', '😂', '👏', '😊', '😍', '🤯'];
+                                const EMOJIS = ['🔥','👏','💯','🙌','😮','👍','✨','❤️'];
                                 replyText = EMOJIS[Math.floor(Math.random() * EMOJIS.length)];
                                 logger.info(`[engage:${taskId}] Reply${ai ? (aiCoolingDown ? ' (AI cooldown)' : '') : ' AI-off'}: reply = single emoji "${replyText}"`);
                             }
@@ -1964,6 +2032,7 @@ export async function runSearchInteractEngagement(page, opts) {
                                 // The banner can re-render on SPA updates; dismiss
                                 // it before every reply so the submit is not swallowed.
                                 await dismissCookieBanner(page, `[engage:${taskId}]`);
+                                await dismissTikTokPromoDialogs(page, `[engage:${taskId}]`);
                                 const replyRes = await postCommentVerified(page, s, replyText, `[engage:${taskId}]`, { mode: 'reply', containerIndex: cIdx, containerSel: CONTAINER_SEL }).catch(err => ({ posted: false, reason: err.message }));
                                 if (replyRes.posted) {
                                     repliedKeys.add(comment.key);

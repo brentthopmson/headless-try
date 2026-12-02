@@ -201,7 +201,7 @@ async function processTask(task) {
         logger.info(
           `[social-chain] ${taskId}: search stage done — engaged=${summary.engaged || 0} failed=${summary.failed || 0} stop=${searchStage}`
         );
-        if (searchStage === 'paused' || searchStage === 'resting' || searchStage === 'account_logged_out') {
+        if (['paused', 'resting', 'account_logged_out', 'rate_limited', 'limit_reached', 'captcha_failed', 'network_error'].includes(searchStage)) {
           chainStoppedBy = searchStage;
           logger.info(`[social-chain] ${taskId}: search stage ${searchStage} — stopping chain before page/activities stages.`);
         }
@@ -276,7 +276,14 @@ async function processTask(task) {
             keyword: h,
             discovered: discovered.some(d => d.username === h),
           })));
-          if (run.stopType) break;
+          if (run.stopType) {
+            const pageStage = stageStatus(run);
+            if (['paused', 'resting', 'account_logged_out', 'rate_limited', 'limit_reached', 'captcha_failed', 'network_error'].includes(pageStage)) {
+              chainStoppedBy = pageStage;
+              logger.info(`[social-chain] ${taskId}: page stage ${pageStage} — stopping chain.`);
+            }
+            break;
+          }
         }
       } else if (handles.length) {
         logger.warn(`[social-chain] ${taskId}: no page runner for ${platform} — ${handles.length} handle(s) not processed`);
@@ -305,22 +312,37 @@ async function processTask(task) {
       addQuota(quota, actRun.quota);
       results.push(...(actRun.results || []).map(r => ({ ...r, stage: "activities" })));
       if (actRun.stopType) {
-        results.push({ stage: "activities", status: "limit_reached", reason: actRun.stopType });
+        const actStage = stageStatus(actRun);
+        results.push({ stage: "activities", status: actStage, reason: actRun.stopType });
+        if (['paused', 'resting', 'account_logged_out', 'rate_limited', 'limit_reached', 'captcha_failed', 'network_error'].includes(actStage)) {
+          chainStoppedBy = actStage;
+          logger.info(`[social-chain] ${taskId}: activities stage ${actStage} — stopping chain.`);
+        }
       }
     }
 
-    // A user pause or a rest stop detected in any stage is authoritative —
+    // A user pause or a rest/limit stop detected in any stage is authoritative —
     // never report the chain as COMPLETED (that let the orchestrator overwrite
     // the sheet's paused/resting status).
-    if (chainStoppedBy === 'account_logged_out' || results.some(r => r && r.reason === 'account_logged_out')) {
+    const hasStatus = (s) => chainStoppedBy === s || results.some(r => r && String(r.status || '').toLowerCase() === s);
+    if (hasStatus('account_logged_out') || results.some(r => r && r.reason === 'account_logged_out')) {
       finalStatus = "PAUSED";
       logger.info(`[social-chain] ${taskId}: ACCOUNT_LOGGED_OUT — chain PAUSED for account replacement.`);
-    } else if (chainStoppedBy === 'paused' || results.some(r => r && String(r.status).toLowerCase() === "paused")) {
+    } else if (hasStatus('paused')) {
       finalStatus = "PAUSED";
       logger.info(`[social-chain] ${taskId}: user pause — chain PAUSED (progress saved).`);
-    } else if (chainStoppedBy === 'resting' || results.some(r => r && String(r.status).toLowerCase() === "resting")) {
+    } else if (hasStatus('captcha_failed')) {
+      finalStatus = "PAUSED";
+      logger.info(`[social-chain] ${taskId}: captcha failed — chain PAUSED (needs attention).`);
+    } else if (hasStatus('rate_limited') || hasStatus('resting')) {
       finalStatus = "RESTING";
-      logger.info(`[social-chain] ${taskId}: rest detected — chain RESTING (progress saved, restUntil preserved).`);
+      logger.info(`[social-chain] ${taskId}: rate limit/rest detected — chain RESTING (progress saved, restUntil preserved).`);
+    } else if (hasStatus('limit_reached')) {
+      finalStatus = "RESTING";
+      logger.info(`[social-chain] ${taskId}: period/cap limit reached — chain RESTING (no further actions this period).`);
+    } else if (hasStatus('network_error')) {
+      finalStatus = "FAILED";
+      logger.info(`[social-chain] ${taskId}: network/transient failure — chain FAILED (tags left pending for retry).`);
     } else {
       finalStatus = "COMPLETED";
       logger.info(

@@ -50,10 +50,12 @@ async function syncServerlessUrl() {
       data: JSON.stringify({ severlessURL: baseUrl + "/", severlessStatus: "ACTIVE" }),
     });
     const res = await axios.post(url, params, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 30000 });
-    if (res.data && res.data.success) {
-      console.log(`[serverless-tunnel] Synced ${baseUrl} -> links.${serverlessId} (severlessId) row ${res.data.rowNumber} OK`);
+    const criticalSkipped = Array.isArray(res?.data?.criticalSkipped) ? res.data.criticalSkipped : [];
+    if (res.data && res.data.success && criticalSkipped.length === 0) {
+      const extra = (res.data.partial || (res.data.skippedHeaders && res.data.skippedHeaders.length)) ? ` skipped=${JSON.stringify(res.data.skippedHeaders)}` : '';
+      console.log(`[serverless-tunnel] Synced ${baseUrl} -> links.${serverlessId} (severlessId) row ${res.data.rowNumber} OK${extra}`);
     } else {
-      console.warn(`[serverless-tunnel] Sync failed: ${JSON.stringify(res.data)}`);
+      console.warn(`[serverless-tunnel] Sync failed/incomplete: ${JSON.stringify(res.data)}`);
     }
   } catch (e) { console.warn("[serverless-tunnel] sync skipped:", e.message); }
 }
